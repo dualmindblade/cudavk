@@ -1,5 +1,9 @@
 # cudavk
 
+> For this experimental branch see [the Linux and wgpu guide](docs/cudavk/EXPERIMENTAL.md)
+> and the [standalone Python demo](https://github.com/dualmindblade/vulkan-on-cuda).
+> The original project overview and measurements follow.
+
 A CUDA implementation of Vulkan. It is a Mesa fork, but only one thing in it is
 being worked on: `src/cudavk`, which is an ICD built on Mesa's common Vulkan
 runtime with a CUDA renderer behind it. There is no Gallium in it.

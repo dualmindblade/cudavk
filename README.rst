@@ -2,6 +2,22 @@
 ======================================================
 
 
+Headless Vulkan on CUDA · experimental cudavk branch
+----------------------------------------------------
+
+Run Vulkan applications on Linux workers that expose CUDA. This fork of
+`zhuker's native cudavk driver <https://github.com/zhuker/mesa/tree/cudapipe-vk-native>`_
+extends wgpu support, multiple color attachments and X11 presentation.
+
+* `Build the driver and run the native tests <docs/cudavk/EXPERIMENTAL.md>`_
+* `Render a landscape from Python and compare it with software Vulkan <https://github.com/dualmindblade/vulkan-on-cuda>`_
+* `Report a problem with this branch <https://github.com/dualmindblade/cudavk/issues>`_
+
+The driver implements a subset of Vulkan. No conformance or vendor
+endorsement is claimed. The general Mesa information below describes the
+upstream project.
+
+
 Source
 ------
 
