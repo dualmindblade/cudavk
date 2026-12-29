@@ -86,9 +86,9 @@ pick_memory(VkPhysicalDevice pdev, uint32_t bits, VkMemoryPropertyFlags want)
 int
 main(int argc, char **argv)
 {
-   const char *vs_path = argc > 1 ? argv[1] : "/tmp/lat/mesh.vert.spv";
-   const char *fs_path = argc > 2 ? argv[2] : "/tmp/lat/mesh.frag.spv";
-   const char *out = argc > 3 ? argv[3] : "/tmp/lat/native_mesh.ppm";
+   const char *vs_path = argc > 1 ? argv[1] : "mesh.vert.spv";
+   const char *fs_path = argc > 2 ? argv[2] : "ubo.frag.spv";
+   const char *out = argc > 3 ? argv[3] : "native_mesh.ppm";
 
    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
                              .apiVersion = VK_API_VERSION_1_3 };

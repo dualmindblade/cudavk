@@ -80,9 +80,9 @@ pick_memory(VkPhysicalDevice pdev, uint32_t bits, VkMemoryPropertyFlags want)
 int
 main(int argc, char **argv)
 {
-   const char *vs_path = argc > 1 ? argv[1] : "/tmp/lat/tex.vert.spv";
-   const char *fs_path = argc > 2 ? argv[2] : "/tmp/lat/lodimp.frag.spv";
-   const char *out = argc > 3 ? argv[3] : "/tmp/lat/native_tex.ppm";
+   const char *vs_path = argc > 1 ? argv[1] : "tex.vert.spv";
+   const char *fs_path = argc > 2 ? argv[2] : "lodimp.frag.spv";
+   const char *out = argc > 3 ? argv[3] : "native_tex.ppm";
 
    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
                              .apiVersion = VK_API_VERSION_1_3 };

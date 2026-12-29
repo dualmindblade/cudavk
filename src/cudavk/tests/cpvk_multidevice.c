@@ -44,8 +44,8 @@ run_device(void *data)
    struct thread_arg *arg = data;
    char *argv[] = {
       (char *)"cpvk_multidevice",
-      (char *)"/tmp/lat/tex.vert.spv",
-      (char *)"/tmp/lat/tex.frag.spv",
+      (char *)"batch.vert.spv",
+      (char *)"batch.frag.spv",
       (char *)arg->out,
       NULL,
    };
@@ -91,8 +91,8 @@ main(void)
    }
 
    struct thread_arg args[2] = {
-      { .gate = &gate, .out = "/tmp/lat/cpvk_multidevice_0.ppm", .result = -1 },
-      { .gate = &gate, .out = "/tmp/lat/cpvk_multidevice_1.ppm", .result = -1 },
+      { .gate = &gate, .out = "cpvk_multidevice_0.ppm", .result = -1 },
+      { .gate = &gate, .out = "cpvk_multidevice_1.ppm", .result = -1 },
    };
    pthread_t threads[2];
    if (pthread_create(&threads[0], NULL, run_device, &args[0]) ||
@@ -105,9 +105,9 @@ main(void)
 
    char *third_argv[] = {
       (char *)"cpvk_multidevice",
-      (char *)"/tmp/lat/tex.vert.spv",
-      (char *)"/tmp/lat/tex.frag.spv",
-      (char *)"/tmp/lat/cpvk_multidevice_2.ppm",
+      (char *)"batch.vert.spv",
+      (char *)"batch.frag.spv",
+      (char *)"cpvk_multidevice_2.ppm",
       NULL,
    };
    int third = cpvk_batchblend_run(4, third_argv, NULL, NULL, NULL);

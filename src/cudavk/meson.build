@@ -276,6 +276,36 @@ if dep_vulkan_loader.found()
     'cpvk_unorm16_attachment',
     'cpvk_wsi',
   ]
+  # The legacy capture tests used untracked files in /tmp/lat. Build
+  # equivalent fixtures from source and keep the PPMs in the build tree.
+  cpvk_fixtures = []
+  cpvk_glslang = find_program('glslangValidator')
+  foreach shader : [
+    'batch.frag',
+    'batch.vert',
+    'colour.frag',
+    'cubedir.frag',
+    'cubelod.frag',
+    'cubesph.frag',
+    'lod.frag',
+    'lodimp.frag',
+    'mesh.vert',
+    'push.vert',
+    'tex.frag',
+    'tex.vert',
+    'tri.vert',
+    'ubo.frag',
+    'ubo.vert',
+    'vtx.vert',
+  ]
+    cpvk_fixtures += custom_target(
+      shader + '.spv',
+      input : 'tests/shaders/' + shader,
+      output : shader + '.spv',
+      command : [cpvk_glslang, '-V', '@INPUT@', '-o', '@OUTPUT@'],
+      build_by_default : false,
+    )
+  endforeach
   foreach test_name : cpvk_test_names
     test_exe = executable(test_name, files('tests/' + test_name + '.c'),
                           dependencies : dep_vulkan_loader,
@@ -286,7 +316,8 @@ if dep_vulkan_loader.found()
          env : cpvk_test_env,
          timeout : 120,
          is_parallel : false,
-         depends : [libvulkan_cudavk, cpvk_devenv_icd])
+         workdir : meson.current_build_dir(),
+         depends : [libvulkan_cudavk, cpvk_devenv_icd] + cpvk_fixtures)
     if test_name == 'cpvk_sampler_two_bindings'
       cpvk_texture_cache_test_exe = test_exe
     endif
