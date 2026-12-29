@@ -295,6 +295,7 @@ if dep_vulkan_loader.found()
     'mrt.frag',
     'constant.frag',
     'derivatives.frag',
+    'shifts.frag',
     'coverage.vert',
     'regions.frag',
     'window.frag',
@@ -333,7 +334,7 @@ if dep_vulkan_loader.found()
     if test_name == 'cpvk_mrt'
       foreach mode : ['split', 'sparse', 'derivatives', 'constant', 'dynamic',
                       'dense', 'dense_classic', 'window', 'window_classic',
-                      'order', 'order_classic']
+                      'order', 'order_classic', 'shifts', 'shifts_classic']
         test('cpvk_mrt_' + mode, test_exe, args : [mode],
              suite : 'cudavk', env : cpvk_test_env, timeout : 120,
              is_parallel : false, workdir : meson.current_build_dir(),

@@ -2181,14 +2181,30 @@ emit_alu(struct ntl_context *ctx, nir_alu_instr *instr)
          : LLVMBuildXor(ctx->builder, src[0], src[1], "");
       break;
    case nir_op_ishl:
-      result = LLVMBuildShl(ctx->builder, src[0], src[1], "");
-      break;
    case nir_op_ishr:
-      result = LLVMBuildAShr(ctx->builder, src[0], src[1], "");
+   case nir_op_ushr: {
+      /* NIR shifts use only the low log2(width) count bits. Its
+       * optimizer is free to remove explicit masks from the shader.
+       * LLVM shifts by the width or more produce poison. NIR also
+       * uses 32-bit counts even for narrower or wider values. */
+      LLVMValueRef mask = LLVMConstInt(i32, bit_size - 1, false);
+      if (num_comp > 1) {
+         LLVMValueRef lanes[NIR_MAX_VEC_COMPONENTS];
+         for (unsigned c = 0; c < num_comp; ++c)
+            lanes[c] = mask;
+         mask = LLVMConstVector(lanes, num_comp);
+      }
+      LLVMValueRef count = LLVMBuildAnd(ctx->builder, src[1], mask, "");
+      if (bit_size != 32)
+         count = LLVMBuildIntCast2(ctx->builder, count, dst_type, false, "");
+      if (instr->op == nir_op_ishl)
+         result = LLVMBuildShl(ctx->builder, src[0], count, "");
+      else if (instr->op == nir_op_ishr)
+         result = LLVMBuildAShr(ctx->builder, src[0], count, "");
+      else
+         result = LLVMBuildLShr(ctx->builder, src[0], count, "");
       break;
-   case nir_op_ushr:
-      result = LLVMBuildLShr(ctx->builder, src[0], src[1], "");
-      break;
+   }
    case nir_op_ineg:
       result = LLVMBuildNeg(ctx->builder, src[0], "");
       break;

@@ -39,6 +39,7 @@ main(int argc, char **argv)
    int split = !strcmp(mode, "split");
    int sparse = !strcmp(mode, "sparse");
    int deriv = !strcmp(mode, "derivatives");
+   int shifts = !strcmp(mode, "shifts") || !strcmp(mode, "shifts_classic");
    int blend = !strcmp(mode, "constant");
    int dynamic = !strcmp(mode, "dynamic");
    int dense = !strcmp(mode, "dense") || !strcmp(mode, "dense_classic");
@@ -51,7 +52,7 @@ main(int argc, char **argv)
    /* 513 * 257 screen quads cross the 131072-quad boundary at 1x. */
    const unsigned W = window ? 1025 : 64;
    const unsigned H = window ? 513 : 64;
-   unsigned targets = split || deriv || blend || dynamic || dense || window || ordered ? 1 : 4;
+   unsigned targets = split || deriv || shifts || blend || dynamic || dense || window || ordered ? 1 : 4;
    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
                              .apiVersion = VK_API_VERSION_1_3 };
    VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -146,9 +147,10 @@ main(int argc, char **argv)
    }
 
    VkShaderModule vs = load_spv(dev, ordered ? "ordered.vert.spv" :
-                                    (dense || window) ? "coverage.vert.spv" :
+                                    (dense || window || shifts) ? "coverage.vert.spv" :
                                     split ? "split.vert.spv" : "tri.vert.spv");
    VkShaderModule fs = load_spv(dev, (split || ordered) ? "split.frag.spv" :
+                                    shifts ? "shifts.frag.spv" :
                                     deriv ? "derivatives.frag.spv" :
                                     window ? "window.frag.spv" :
                                     (blend || dynamic || dense) ? "constant.frag.spv" : "mrt.frag.spv");
@@ -274,8 +276,8 @@ main(int argc, char **argv)
    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
    if (ordered) {
       vkCmdDraw(cmd, 3, 256 * H, 0, 0);
-   } else if (dense || window) {
-      vkCmdDraw(cmd, 3, dense ? W * H : 1, window ? 3 : 0, 0);
+   } else if (dense || window || shifts) {
+      vkCmdDraw(cmd, 3, dense ? W * H : 1, (window || shifts) ? 3 : 0, 0);
    } else if (split) {
       vkCmdDraw(cmd, 3, 262145, 3, 7);
       vkCmdDraw(cmd, 262145 * 3, 1, 3, 9);
@@ -327,13 +329,25 @@ main(int argc, char **argv)
       VkImageSubresource sub = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
       VkSubresourceLayout l;
       vkGetImageSubresourceLayout(dev, img[i], &sub, &l);
-      if (dense || window || ordered) {
+      if (dense || window || ordered || shifts) {
          const uint8_t cyan[] = { 0, 255, 255, ordered ? 255 : 0 };
          const uint8_t red[] = { 255, 0, 0, 255 };
          for (unsigned y = 0; y < H; ++y) {
             for (unsigned x = 0; x < W; ++x) {
                const uint8_t *px = (const uint8_t *)map + l.offset + y * l.rowPitch + 4 * x;
                const uint8_t *want = window && y < 31 ? red : cyan;
+               uint8_t lanes[4];
+               if (shifts) {
+                  const uint32_t word = 0xe38d4711u;
+                  const unsigned k = y * W + x;
+                  const unsigned bits = (k / 4u) & 31u;
+                  lanes[0] = (uint8_t)(word >> ((k & 3u) * 8u));
+                  lanes[1] = (uint8_t)(word >> bits);
+                  lanes[2] = (uint8_t)((word << bits) >> 24);
+                  /* The high bit is set. Complement to sign-extend portably. */
+                  lanes[3] = (uint8_t)~((~word) >> bits);
+                  want = lanes;
+               }
                if (memcmp(px, want, 4) && ++errors < 5)
                   fprintf(stderr, "%s (%u,%u): %u %u %u %u\n",
                           mode, x, y, px[0], px[1], px[2], px[3]);
