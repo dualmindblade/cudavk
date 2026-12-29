@@ -4,7 +4,7 @@ This experimental branch adds Linux rendering and regression tests to [zhuker's 
 
 Useful for testing a trusted application in a Linux environment with CUDA access, including headless workers. The software window system integration can also present to X11. No system-wide install is needed. The API implementation is incomplete. This project makes no conformance or provider support claim.
 
-Try the [standalone Python and WGSL demo](https://github.com/dualmindblade/vulkan-on-cuda/tree/4f61acf6e1003e31f6239f28ca205370055ca961) for a small example with saved pictures, a software Vulkan reference and an optional Modal launcher. It uses [the tested driver revision](https://github.com/dualmindblade/cudavk/commit/517ff685ec515825b03ed5e570f55513fc4a7520). No cloud account is required to compare the archived images.
+Try the [standalone Python and WGSL demo](https://github.com/dualmindblade/vulkan-on-cuda/tree/f5119ce13e4e79bceb51ebbb06525d95c56c9d02) for a small example with saved pictures, a software Vulkan reference and an optional Modal launcher. It uses [the tested driver revision](https://github.com/dualmindblade/cudavk/commit/33f3e5dedf9bc9ff671815dabc87cd544e919532). No cloud account is required to compare the archived images.
 
 ## Build and run the native tests
 
@@ -45,10 +45,13 @@ Check for the cudavk adapter before interpreting results. Run the application wi
 | [X11 and mixed semaphore waits](https://github.com/dualmindblade/cudavk/commit/8c5f7f7ae0617f6233f0284379d32c89a4c3e0ab) | 79/79 | L4 |
 | [wgpu, attachment and memory changes](https://github.com/dualmindblade/cudavk/commit/d42aa7c7958c5657db7a5a38b89db28689ce8a1f) | 93/93 | A10 |
 | [Stable ordering](https://github.com/dualmindblade/cudavk/commit/517ff685ec515825b03ed5e570f55513fc4a7520) | 95/95 | A10 and L4 |
+| [Variable shift counts](https://github.com/dualmindblade/cudavk/commit/33f3e5dedf9bc9ff671815dabc87cd544e919532) | 97/97 | A10 and L4 |
 
 The original checkout passed 54 of 79 tests. The other 25 depended on files missing from the repository. The replacements exercise the inputs and expected results in the tests. The original shader binaries were unavailable for comparison.
 
-The expanded native suite passed all 95 cases on NVIDIA A10 and L4 workers. Two order tests draw clipped geometry and a final opaque layer. Before the ordering change each returned the wrong color at all 4,096 pixels. Afterwards both returned zero wrong pixels.
+The expanded native suite passed all 97 cases on NVIDIA A10 and L4 workers. Two order tests draw clipped geometry and a final opaque layer. Before the ordering change each returned the wrong color at all 4,096 pixels. Afterwards both returned zero wrong pixels.
+
+Two more tests check packed fields read with variable shifts on both raster paths. NIR can remove an explicit shift mask. The LLVM translation now bounds the count to the value width even when that happens. Each test went from 4,092 incorrect pixels out of 4,096 to zero.
 
 In a separate Rust/wgpu application, 20 desktop images, 20 mobile terrain views rendered by a Linux test executable, and six editor views passed comparison with software Vulkan. Direct X11 readbacks also matched the game's captures in the tested sessions. These checks cover one application and a set of focused cases.
 
