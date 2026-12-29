@@ -5380,7 +5380,6 @@ cp_rast_args_unclip(struct cp_rasterize_args *ra, uint64_t positions,
 struct cp_clip_alloc {
    bool taken;
    bool runs;
-   bool stable;
    unsigned max_clipped;
    CUdeviceptr clipped, clip_count, prim_refs, active_ids;
 };
@@ -5957,8 +5956,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
    int clip_x1 = MIN2((int)w - 1, (int)(vp_x + vp_w - 0.501f));
    int clip_y1 = MIN2((int)h - 1, (int)(vp_y + vp_h - 0.501f));
    /*
-    * A batch whose primitives can be resolved to their draw — the same
-    * stable-clip condition as the fragment tables — carries one rectangle
+    * A batch with per-draw rows for blending or fragment constants carries one rectangle
     * per draw instead of folding the scissor in here, so draws that disagree
     * on it merge. Everything else takes the recorded (or live, unbatched)
     * scissor exactly as before. A deferred draw's scissor is its snapshot,
@@ -6511,7 +6509,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
                rast_args.rect_draw_slices = slices_dev;
                rast_args.clip_rects = rects_dev;
                rast_args.num_rect_slices = batch_draws;
-               rast_args.rect_prim_shift = 0;   /* 2 once stable clip runs */
+               rast_args.rect_prim_shift = 0;   /* set after clipping */
             }
          }
 
@@ -6622,14 +6620,16 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
          const unsigned max_clipped_early = num_triangles * CP_CLIP_MAX_OUT;
          const bool clip_block_runs = screen->kernels.clip_triangles &&
                                       num_vs_outputs <= CP_MAX_CLIP_SLOTS;
-         bool stable_clip_early = late_depth || state->blend.enable ||
-            (batch_draws > 1 && state->fs && state->fs->reads_const_bufs);
+         /* Even an opaque draw with no constant buffers needs primitive
+          * order. The visibility buffer breaks depth ties with the triangle
+          * ID, so IDs assigned by atomicAdd let CUDA scheduling decide the
+          * colour at an overlap. Give each input its own fixed slot range.
+          * Only the list of work, never the ID, may be compacted. */
          CUdeviceptr clip_count_early = 0, active_ids_early = 0;
          if (fetch_fold && clip_block_runs) {
             clip_count_early = cp_scratch_alloc_device(cp, 4);
-            if (stable_clip_early)
-               active_ids_early = cp_scratch_alloc_device(
-                  cp, (size_t)max_clipped_early * sizeof(uint32_t));
+            active_ids_early = cp_scratch_alloc_device(
+               cp, (size_t)max_clipped_early * sizeof(uint32_t));
          }
 
          /*
@@ -6654,8 +6654,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
              * first; the fill relaunch inside a pass still clears its own. */
             vf_args.seed_counts = cp->cur_qset.counts;
             vf_args.seed_clip_count = clip_count_early;
-            vf_args.clip_seed = stable_clip_early && !active_ids_early
-               ? max_clipped_early : 0u;
+            vf_args.clip_seed = active_ids_early ? 0u : max_clipped_early;
          }
 
          /* Nothing to gather when the shader declares no inputs — but it still
@@ -6911,13 +6910,12 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
          struct cp_clip_alloc clip_alloc = { 0 };
          if (!cp_debug->no_clip_alloc_hoist) {
             clip_alloc.taken = true;
-            clip_alloc.stable = stable_clip_early;
             clip_alloc.max_clipped = max_clipped_early;
             if (clip_block_runs) {
                /* Match the allocations of the non-hoisted clip block. */
                clip_alloc.clipped = cp_scratch_alloc_device(
                   cp, (size_t)max_clipped_early * 3 * out_stride);
-               clip_alloc.clip_count = clip_count_early
+               clip_alloc.clip_count = fetch_fold
                   ? clip_count_early : cp_scratch_alloc_device(cp, 4);
                clip_alloc.prim_refs = !cp_debug->no_prim_refs &&
                                       !cp_debug->debug_fs
@@ -6925,11 +6923,9 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
                        cp, (size_t)max_clipped_early * sizeof(uint64_t)) : 0;
                clip_alloc.runs = clip_alloc.clipped && clip_alloc.clip_count;
                if (clip_alloc.runs)
-                  clip_alloc.active_ids = active_ids_early ? active_ids_early
-                     : (stable_clip_early
-                        ? cp_scratch_alloc_device(
-                             cp, (size_t)max_clipped_early * sizeof(uint32_t))
-                        : 0);
+                  clip_alloc.active_ids = fetch_fold ? active_ids_early
+                     : cp_scratch_alloc_device(
+                          cp, (size_t)max_clipped_early * sizeof(uint32_t));
             }
          }
 
@@ -6963,7 +6959,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
              * back, because the clip block sets it itself and a deferred
              * clip's rollback snapshots the pre-clip value. */
             unsigned saved_prim_shift = cp->fs_batch.prim_shift;
-            if (clip_alloc.runs && clip_alloc.stable)
+            if (clip_alloc.runs)
                cp->fs_batch.prim_shift = CP_CLIP_PRIM_SHIFT;
             shade_hoisted = true;
             shade_marked = true;
@@ -7063,7 +7059,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
                        cp, (size_t)max_clipped * 3 * out_stride);
                /* Allocated above the fetch when that launch seeded it. */
                CUdeviceptr clip_count = clip_alloc.taken ? clip_alloc.clip_count
-                  : (clip_count_early
+                  : (fetch_fold
                      ? clip_count_early : cp_scratch_alloc_device(cp, 4));
                /* Exact worst-case table, generation-owned beside the original
                 * VS output and clipped scratch. Refusal keeps clip+copy. */
@@ -7086,52 +7082,26 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
                }
 
                if (clipped && clip_count) {
-                  /*
-                   * A blended draw is composited in primitive order, so its
-                   * primitives have to *be* in submission order — which
-                   * compaction by atomicAdd does not promise. This applies to
-                   * one draw too: the older GFXR capture draws each text label
-                   * as black outline primitives followed by coloured fill
-                   * primitives, and compaction randomly put the outline on top.
-                   * Stable mode gives every input triangle a fixed slot range
-                   * and retires the ones it does not fill, so the rasterizer
-                   * skips holes without changing primitive order.
-                   *
-                   * An opaque batch whose fragment shader reads a constant
-                   * buffer needs it too: the primitive index has to name the
-                   * input triangle, or cp_write_batch_rows() maps fragments
-                   * to the wrong draw's material. An opaque batch whose
-                   * shader reads none keeps the compacting path — stable mode
-                   * rasterizes the whole 4x slot array, holes and all, and
-                   * multithreading paid 72% for ordering nothing consumes.
-                   */
-                  bool stable_clip = late_depth || state->blend.enable ||
-                     (batch_draws > 1 && state->fs &&
-                      state->fs->reads_const_bufs);
-                  /* Stable IDs no longer require rasterizing all seven unused
-                   * slots beside the usual one-triangle output.  The clipper
-                   * appends live fixed-slot IDs here; allocation failure keeps
-                   * the proven hole-filled path as a correctness fallback. */
-                  assert(!clip_alloc.taken || clip_alloc.stable == stable_clip);
+                  /* Use the same allocation that determined the fetch
+                   * seed. If the ID list did not fit, rasterize all slots
+                   * and skip holes. Never retry a failed list allocation
+                   * after seeding the counter for the hole-filled path. */
                   CUdeviceptr active_ids = clip_alloc.taken
                      ? clip_alloc.active_ids
-                     : (active_ids_early ? active_ids_early
-                        : (stable_clip
-                           ? cp_scratch_alloc_device(
-                                cp, (size_t)max_clipped * sizeof(uint32_t))
-                           : 0));
+                     : (fetch_fold ? active_ids_early
+                        : cp_scratch_alloc_device(
+                             cp, (size_t)max_clipped * sizeof(uint32_t)));
 
                   if (cp_debug->debug_clip)
-                     fprintf(stderr, "clip: tris=%u batch_draws=%u stable=%d "
+                     fprintf(stderr, "clip: tris=%u batch_draws=%u stable=1 "
                              "reads_cb=%d\n", num_triangles, batch_draws,
-                             (int)stable_clip,
                              state->fs ? (int)state->fs->reads_const_bufs : -1);
 
                   /* Seeded by cp_vertex_fetch when the fold is on; the value
                    * is the same expression either way. */
                   if (!fetch_fold)
                      cuMemsetD32Async(clip_count,
-                                      stable_clip && !active_ids ? max_clipped : 0,
+                                      active_ids ? 0 : max_clipped,
                                       1, cp->stream);
 
                   uint32_t flat_outputs = 0;
@@ -7156,7 +7126,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
                      .num_triangles = num_triangles,
                      .num_slots = num_vs_outputs,
                      .max_triangles = max_clipped,
-                     .stable = stable_clip,
+                     .stable = true,
                   };
                   /*
                    * Fused path: hold the launch, and let the first
@@ -7196,10 +7166,8 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
                      if (active_ids)
                         rast_args.num_triangles = max_clipped;
                      rast_num_triangles = max_clipped;
-                     if (stable_clip) {
-                        cp->fs_batch.prim_shift = CP_CLIP_PRIM_SHIFT;
-                        rast_args.rect_prim_shift = CP_CLIP_PRIM_SHIFT;
-                     }
+                     cp->fs_batch.prim_shift = CP_CLIP_PRIM_SHIFT;
+                     rast_args.rect_prim_shift = CP_CLIP_PRIM_SHIFT;
                   } else {
                      fprintf(stderr, "cudavk: clip launch failed (%d)\n",
                              clip_err);

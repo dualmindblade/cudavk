@@ -43,6 +43,7 @@ main(int argc, char **argv)
    int dynamic = !strcmp(mode, "dynamic");
    int dense = !strcmp(mode, "dense") || !strcmp(mode, "dense_classic");
    int window = !strcmp(mode, "window") || !strcmp(mode, "window_classic");
+   int ordered = !strcmp(mode, "order") || !strcmp(mode, "order_classic");
    if (strstr(mode, "_classic")) {
       setenv("CUDAVK_NO_INLINE_FS", "1", 1);
       setenv("CUDAVK_NO_FUSED_INTERP", "1", 1);
@@ -50,7 +51,7 @@ main(int argc, char **argv)
    /* 513 * 257 screen quads cross the 131072-quad boundary at 1x. */
    const unsigned W = window ? 1025 : 64;
    const unsigned H = window ? 513 : 64;
-   unsigned targets = split || deriv || blend || dynamic || dense || window ? 1 : 4;
+   unsigned targets = split || deriv || blend || dynamic || dense || window || ordered ? 1 : 4;
    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
                              .apiVersion = VK_API_VERSION_1_3 };
    VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -144,9 +145,10 @@ main(int argc, char **argv)
       at[i].imageView = view[i];
    }
 
-   VkShaderModule vs = load_spv(dev, (dense || window) ? "coverage.vert.spv" :
+   VkShaderModule vs = load_spv(dev, ordered ? "ordered.vert.spv" :
+                                    (dense || window) ? "coverage.vert.spv" :
                                     split ? "split.vert.spv" : "tri.vert.spv");
-   VkShaderModule fs = load_spv(dev, split ? "split.frag.spv" :
+   VkShaderModule fs = load_spv(dev, (split || ordered) ? "split.frag.spv" :
                                     deriv ? "derivatives.frag.spv" :
                                     window ? "window.frag.spv" :
                                     (blend || dynamic || dense) ? "constant.frag.spv" : "mrt.frag.spv");
@@ -270,7 +272,9 @@ main(int argc, char **argv)
    }
    beginRendering(cmd, &ri);
    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-   if (dense || window) {
+   if (ordered) {
+      vkCmdDraw(cmd, 3, 256 * H, 0, 0);
+   } else if (dense || window) {
       vkCmdDraw(cmd, 3, dense ? W * H : 1, window ? 3 : 0, 0);
    } else if (split) {
       vkCmdDraw(cmd, 3, 262145, 3, 7);
@@ -323,8 +327,9 @@ main(int argc, char **argv)
       VkImageSubresource sub = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
       VkSubresourceLayout l;
       vkGetImageSubresourceLayout(dev, img[i], &sub, &l);
-      if (dense || window) {
-         const uint8_t cyan[] = { 0, 255, 255, 0 }, red[] = { 255, 0, 0, 255 };
+      if (dense || window || ordered) {
+         const uint8_t cyan[] = { 0, 255, 255, ordered ? 255 : 0 };
+         const uint8_t red[] = { 255, 0, 0, 255 };
          for (unsigned y = 0; y < H; ++y) {
             for (unsigned x = 0; x < W; ++x) {
                const uint8_t *px = (const uint8_t *)map + l.offset + y * l.rowPitch + 4 * x;
