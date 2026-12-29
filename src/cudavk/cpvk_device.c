@@ -40,10 +40,16 @@
  * them defines an alias forwarder; lavapipe is the model.
  */
 static const struct vk_instance_extension_table cpvk_instance_extensions = {
-   /* Mesa WSI common supplies a real headless surface implementation. No X11,
-    * Wayland or display platform extension is exposed by this build. */
+   /* Mesa's software WSI presents host-visible swapchain images. The
+    * renderer still runs on CUDA. No DRI device or display GPU is needed. */
    .KHR_surface = true,
    .EXT_headless_surface = true,
+#ifdef VK_USE_PLATFORM_XCB_KHR
+   .KHR_xcb_surface = true,
+#endif
+#ifdef VK_USE_PLATFORM_XLIB_KHR
+   .KHR_xlib_surface = true,
+#endif
    .KHR_get_physical_device_properties2 = true,
 };
 
@@ -57,7 +63,7 @@ static const struct vk_device_extension_table cpvk_device_extensions = {
     * is what it did. */
    .KHR_dynamic_rendering = true,
 
-   /* Real CPU-visible headless swapchains through Mesa WSI common. */
+   /* CPU-visible headless and X11 swapchains through Mesa WSI common. */
    .KHR_swapchain = true,
 
    /*

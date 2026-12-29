@@ -107,10 +107,24 @@ main(void)
    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
    VkFence fence;
    CHECK(vkCreateFence(device, &fci, NULL, &fence));
+   VkSemaphoreCreateInfo sm = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+   VkSemaphore waits[2];
+   CHECK(vkCreateSemaphore(device, &sm, NULL, &waits[0]));
+   CHECK(vkCreateSemaphore(device, &sm, NULL, &waits[1]));
    uint32_t image_index;
    CHECK(vkAcquireNextImageKHR(device, swapchain, UINT64_MAX,
-                               VK_NULL_HANDLE, fence, &image_index));
-   CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
+                               waits[0], fence, &image_index));
+   /* An acquisition is ready, but cannot satisfy an unrelated native wait. */
+   VkFence fences[2] = { fence };
+   CHECK(vkCreateFence(device, &fci, NULL, &fences[1]));
+   if (vkWaitForFences(device, 2, fences, VK_TRUE, 0) != VK_TIMEOUT)
+      return 2;
+   VkSubmitInfo signal = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .signalSemaphoreCount = 1, .pSignalSemaphores = &waits[1],
+   };
+   CHECK(vkQueueSubmit(queue, 1, &signal, fences[1]));
+   CHECK(vkWaitForFences(device, 2, fences, VK_TRUE, UINT64_MAX));
 
    VkCommandPoolCreateInfo pci = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -150,8 +164,11 @@ main(void)
                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
                         0, NULL, 0, NULL, 1, &barrier);
    CHECK(vkEndCommandBuffer(cmd));
+   VkPipelineStageFlags stages[2] = { VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT };
    VkSubmitInfo submit = {
       .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .waitSemaphoreCount = 2, .pWaitSemaphores = waits, .pWaitDstStageMask = stages,
       .commandBufferCount = 1,
       .pCommandBuffers = &cmd,
    };
@@ -167,7 +184,10 @@ main(void)
 
    vkDestroyCommandPool(device, pool, NULL);
    free(images);
-   vkDestroyFence(device, fence, NULL);
+   for (unsigned i = 0; i < 2; ++i) {
+      vkDestroyFence(device, fences[i], NULL);
+      vkDestroySemaphore(device, waits[i], NULL);
+   }
    vkDestroySwapchainKHR(device, swapchain, NULL);
    vkDestroyDevice(device, NULL);
    vkDestroySurfaceKHR(instance, surface, NULL);

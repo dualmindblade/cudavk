@@ -56,6 +56,9 @@
 #include "cpvk_private.h"
 
 #include "vk_sync.h"
+#include "vk_sync_dummy.h"
+#include "vk_fence.h"
+#include "vk_semaphore.h"
 #include "util/timespec.h"
 
 /* The enqueue epoch only, not the census interception: this file's one stream
@@ -204,6 +207,8 @@ bool
 cpvk_sync_gpu_wait(struct vk_device *device, struct vk_sync *vk_sync,
                    uint64_t wait_value, CUstream stream)
 {
+   if (vk_sync->type != cpvk_sync_types[0])
+      return false; /* let vk_sync_wait handle foreign payloads */
    struct cpvk_sync *sync = cpvk_sync_from_vk(vk_sync);
 
    mtx_lock(&sync->lock);
@@ -435,3 +440,47 @@ const struct vk_sync_type *const cpvk_sync_types[] = {
    &cpvk_sync_type,
    NULL,
 };
+
+/* Software WSI returns an already satisfied dummy sync after acquiring
+ * an image. Mesa assumes a single-type driver can wait on several syncs
+ * using the first payload's implementation. A dummy followed by a real
+ * semaphore would therefore skip the latter (or trip a runtime assertion).
+ * Preserve the temporary payload lifetime but use our native signalled
+ * binary representation. Only the dummy can be translated this way. */
+static VkResult
+cpvk_acquire_payload(struct vk_device *dev, struct vk_sync **payload)
+{
+   if (!*payload || (*payload)->type != &vk_sync_dummy_type)
+      return VK_SUCCESS;
+   struct vk_sync *ready;
+   VkResult result = vk_sync_create(dev, &cpvk_sync_type, 0, 1, &ready);
+   if (result != VK_SUCCESS)
+      return result;
+   vk_sync_destroy(dev, *payload);
+   *payload = ready;
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+cpvk_AcquireNextImage2KHR(VkDevice device, const VkAcquireNextImageInfoKHR *info,
+                          uint32_t *index)
+{
+   VK_FROM_HANDLE(cpvk_device, dev, device);
+   VkResult result = wsi_common_acquire_next_image2(dev->vk.physical->wsi_device,
+                                                    device, info, index);
+   if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
+      return result;
+   if (info->semaphore) {
+      VK_FROM_HANDLE(vk_semaphore, sem, info->semaphore);
+      VkResult r = cpvk_acquire_payload(&dev->vk, &sem->temporary);
+      if (r != VK_SUCCESS)
+         return r;
+   }
+   if (info->fence) {
+      VK_FROM_HANDLE(vk_fence, fence, info->fence);
+      VkResult r = cpvk_acquire_payload(&dev->vk, &fence->temporary);
+      if (r != VK_SUCCESS)
+         return r;
+   }
+   return result;
+}
