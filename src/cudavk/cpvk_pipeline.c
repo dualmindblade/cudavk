@@ -1005,16 +1005,28 @@ cpvk_compile_stage(struct cpvk_device *dev,
    };
 
    unsigned char hash[BLAKE3_OUT_LEN];
-   vk_pipeline_hash_shader_stage(flags, stage, &rstate, hash);
-
    void *mem_ctx = ralloc_context(NULL);
    nir_shader *nir = NULL;
-   *result = vk_pipeline_shader_stage_to_nir(&dev->vk, flags, stage,
-                                             &cpvk_spirv_options,
-                                             &cp_nir_options, mem_ctx, &nir);
-   if (*result != VK_SUCCESS) {
-      ralloc_free(mem_ctx);
-      return NULL;
+   if (stage) {
+      vk_pipeline_hash_shader_stage(flags, stage, &rstate, hash);
+      *result = vk_pipeline_shader_stage_to_nir(&dev->vk, flags, stage,
+                                                &cpvk_spirv_options,
+                                                &cp_nir_options, mem_ctx, &nir);
+      if (*result != VK_SUCCESS) {
+         ralloc_free(mem_ctx);
+         return NULL;
+      }
+   } else {
+      /* Vulkan allows a vertex-only pipeline for shadow maps. The CUDA
+       * fragment epilogue owns depth writeback even with no colour output,
+       * so give it a real empty shader, shared by every such pipeline. */
+      static const char empty_fs[] = "cudavk empty fragment shader";
+      _mesa_blake3_compute(empty_fs, sizeof(empty_fs), hash);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &cp_nir_options, "%s", empty_fs);
+      nir = b.shader;
+      ralloc_steal(mem_ctx, nir);
+      *result = VK_SUCCESS;
    }
 
    /* Descriptor lowering bakes the constant-buffer slot and flat descriptor
@@ -1181,9 +1193,25 @@ cpvk_compile_stage(struct cpvk_device *dev,
 
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
+   /* A compare gather returns four tests, unlike a filtered Dref
+    * sample. Do not silently substitute either that or a constant. */
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (tex->op == nir_texop_tg4 && tex->is_shadow) {
+                  *result = VK_ERROR_FEATURE_NOT_PRESENT;
+                  ralloc_free(mem_ctx);
+                  return NULL;
+               }
+            }
+         }
+      }
+   }
    unsigned sampler_opts = cpvk_nir_sampler_opts(nir);
    const char *sampler_ptx = cpvk_sampler_ptx(dev, sampler_opts);
-   bool frag = stage->stage == VK_SHADER_STAGE_FRAGMENT_BIT;
+   bool frag = nir->info.stage == MESA_SHADER_FRAGMENT;
    struct cp_shader_binary *bin =
       cp_compile_nir_to_ptx(nir, dev->pdev->sm_major, dev->pdev->sm_minor,
                             sampler_ptx, dev->cp_dev.kernels.math_ptx,
@@ -1309,8 +1337,22 @@ cpvk_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache cache,
             fprintf(stderr, "cudavk: stencil test/write state is not "
                     "implemented and is ignored\n");
       }
-      if ((info->pColorBlendState &&
-           info->pColorBlendState->attachmentCount > 1) || bounds_visible) {
+      /* The writeback shares one blend equation and mask, as required
+       * when independentBlend is disabled. Compare only active fields. */
+      const VkPipelineColorBlendStateCreateInfo *cb = info->pColorBlendState;
+      bool invalid_blend = cb && cb->attachmentCount > CP_MAX_COLOR_ATTACHMENTS;
+      for (unsigned j = 1; cb && !invalid_blend && j < cb->attachmentCount; ++j) {
+         const VkPipelineColorBlendAttachmentState *a = &cb->pAttachments[0];
+         const VkPipelineColorBlendAttachmentState *b = &cb->pAttachments[j];
+         invalid_blend = a->colorWriteMask != b->colorWriteMask ||
+            a->blendEnable != b->blendEnable ||
+            (a->blendEnable && (a->srcColorBlendFactor != b->srcColorBlendFactor ||
+             a->dstColorBlendFactor != b->dstColorBlendFactor ||
+             a->srcAlphaBlendFactor != b->srcAlphaBlendFactor ||
+             a->dstAlphaBlendFactor != b->dstAlphaBlendFactor ||
+             a->colorBlendOp != b->colorBlendOp || a->alphaBlendOp != b->alphaBlendOp));
+      }
+      if (invalid_blend || bounds_visible) {
          if (first_error == VK_SUCCESS)
             first_error = vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
          continue;
@@ -1343,7 +1385,18 @@ cpvk_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache cache,
          else
             pipeline->vs = bin;
       }
+      if (result == VK_SUCCESS && pipeline->vs && !pipeline->fs &&
+          (!info->pColorBlendState || !info->pColorBlendState->attachmentCount))
+         pipeline->fs = cpvk_compile_stage(dev, info->flags, NULL, NULL, &result);
+      if (result == VK_SUCCESS &&
+          ((pipeline->vs && pipeline->vs->nir_num_outputs > CP_MAX_CLIP_SLOTS) ||
+           (pipeline->fs && pipeline->fs->nir_num_inputs > CP_MAX_FS_INPUTS))) {
+         fprintf(stderr, "cudavk: pipeline exceeds clip or interpolation slots\n");
+         result = VK_ERROR_FEATURE_NOT_PRESENT;
+      }
       if (result != VK_SUCCESS || !pipeline->vs || !pipeline->fs) {
+         fprintf(stderr, "cudavk: graphics pipeline failed (result %d, vs %d, fs %d)\n",
+                 result, !!pipeline->vs, !!pipeline->fs);
          cpvk_pipeline_unref(pipeline);
          if (first_error == VK_SUCCESS) {
             VkResult error = result != VK_SUCCESS
@@ -1384,7 +1437,6 @@ cpvk_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache cache,
           * and Vulkan's alike. */
          .depth_func = ds ? (unsigned)ds->depthCompareOp : CP_FUNC_ALWAYS,
       };
-      const VkPipelineColorBlendStateCreateInfo *cb = info->pColorBlendState;
       if (cb && cb->attachmentCount) {
          const VkPipelineColorBlendAttachmentState *at = &cb->pAttachments[0];
          pipeline->blend = (struct cp_blend_desc) {
@@ -1396,7 +1448,7 @@ cpvk_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache cache,
              * machinery disappears at once. The output is wrong on purpose.
              */
             .enable = at->blendEnable && !cp_debug->unsafe_force_opaque,
-            .colormask = at->colorWriteMask ? at->colorWriteMask : 0xF,
+            .colormask = at->colorWriteMask,
             /*
              * The equation itself, which was missing: only `enable` and the
              * write mask were being resolved, so every blended draw combined
@@ -1449,6 +1501,8 @@ cpvk_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache cache,
       bool dynamic_viewport = false, dynamic_scissor = false;
       const VkPipelineDynamicStateCreateInfo *dyn = info->pDynamicState;
       for (uint32_t s = 0; dyn && s < dyn->dynamicStateCount; s++) {
+         pipeline->dynamic_blend_constants |=
+            dyn->pDynamicStates[s] == VK_DYNAMIC_STATE_BLEND_CONSTANTS;
          dynamic_viewport |=
             dyn->pDynamicStates[s] == VK_DYNAMIC_STATE_VIEWPORT ||
             dyn->pDynamicStates[s] == VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT;
@@ -1456,6 +1510,8 @@ cpvk_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache cache,
             dyn->pDynamicStates[s] == VK_DYNAMIC_STATE_SCISSOR ||
             dyn->pDynamicStates[s] == VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT;
       }
+      if (pipeline->blend.enable && !pipeline->dynamic_blend_constants)
+         memcpy(pipeline->blend.constants, cb->blendConstants, sizeof(cb->blendConstants));
       const VkPipelineViewportStateCreateInfo *vp = info->pViewportState;
       if (vp && !dynamic_viewport && vp->viewportCount && vp->pViewports) {
          const VkViewport *v = &vp->pViewports[0];

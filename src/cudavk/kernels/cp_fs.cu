@@ -417,12 +417,13 @@ cp_abuf_scatter_colors(uint64_t fs_out, uint32_t fs_out_stride,
 #endif /* CP_ABUF_INSTRUMENT */
 
 extern "C" __global__ void
-cp_fs_interpolate(struct cp_fs_interp_args args)
+cp_fs_interpolate(struct cp_fs_interp_args args,
+                  uint32_t first_quad, uint32_t num_quads)
 {
    uint32_t quad = blockIdx.x * blockDim.x + threadIdx.x;
-   uint32_t quad_h = (args.height + 1) / 2;
-   if (quad >= args.quad_width * quad_h)
+   if (quad >= num_quads)
       return;
+   quad += first_quad;
 
    uint32_t qx = (quad % args.quad_width) * 2;
    uint32_t qy = (quad / args.quad_width) * 2;
@@ -600,7 +601,8 @@ cp_fs_interpolate(struct cp_fs_interp_args args)
  * compiled in, so a verification run always sees the peel interpolator's.
  */
 extern "C" __global__ void
-cp_fs_compact(struct cp_fs_interp_args args)
+cp_fs_compact(struct cp_fs_interp_args args,
+              uint32_t first_quad, uint32_t num_quads)
 {
    /*
     * First instruction, so the launch may claim CP_PDL_ANY: nothing is read
@@ -610,9 +612,9 @@ cp_fs_compact(struct cp_fs_interp_args args)
    CP_PDL_WAIT3();
 
    uint32_t quad = blockIdx.x * blockDim.x + threadIdx.x;
-   uint32_t quad_h = (args.height + 1) / 2;
-   if (quad >= args.quad_width * quad_h)
+   if (quad >= num_quads)
       return;
+   quad += first_quad;
 
    uint32_t qx = (quad % args.quad_width) * 2;
    uint32_t qy = (quad / args.quad_width) * 2;
@@ -721,7 +723,8 @@ enum {
 };
 
 static __device__ __forceinline__ float
-cp_blend_factor(uint32_t factor, float src, float src_a, float dst, float dst_a)
+cp_blend_factor(uint32_t factor, float src, float src_a, float dst, float dst_a,
+                const float *constants, int channel)
 {
    switch (factor) {
    case CP_BLENDFACTOR_ONE:           return 1.0f;
@@ -729,7 +732,12 @@ cp_blend_factor(uint32_t factor, float src, float src_a, float dst, float dst_a)
    case CP_BLENDFACTOR_SRC_ALPHA:     return src_a;
    case CP_BLENDFACTOR_DST_ALPHA:     return dst_a;
    case CP_BLENDFACTOR_DST_COLOR:     return dst;
-   case CP_BLENDFACTOR_SRC_ALPHA_SATURATE: return fminf(src_a, 1.0f - dst_a);
+   case CP_BLENDFACTOR_SRC_ALPHA_SATURATE:
+      return channel == 3 ? 1.0f : fminf(src_a, 1.0f - dst_a);
+   case CP_BLENDFACTOR_CONST_COLOR: return constants[channel];
+   case CP_BLENDFACTOR_CONST_ALPHA: return constants[3];
+   case CP_BLENDFACTOR_INV_CONST_COLOR: return 1.0f - constants[channel];
+   case CP_BLENDFACTOR_INV_CONST_ALPHA: return 1.0f - constants[3];
    case CP_BLENDFACTOR_ZERO:          return 0.0f;
    case CP_BLENDFACTOR_INV_SRC_COLOR: return 1.0f - src;
    case CP_BLENDFACTOR_INV_SRC_ALPHA: return 1.0f - src_a;
@@ -831,27 +839,39 @@ cp_half_to_float_wb(unsigned short h)
  * `dst` is the attachment's decoded value; `out` may alias neither.
  */
 static __device__ __forceinline__ void
-cp_blend_resolve(const struct cp_blend_desc *b, const float *src,
-                 const float *dst, float *out)
+cp_blend_resolve(const struct cp_blend_desc *b, uint32_t encoding,
+                 const float *input, const float *dst, float *out)
 {
-   if (b->enable) {
-      for (int c = 0; c < 3; c++) {
-         float sf = cp_blend_factor(b->rgb_src_factor, src[c], src[3], dst[c], dst[3]);
-         float df = cp_blend_factor(b->rgb_dst_factor, src[c], src[3], dst[c], dst[3]);
-         out[c] = cp_blend_combine(b->rgb_func, src[c] * sf, dst[c] * df);
+   bool normalized = encoding == CP_COLOR_R8G8B8A8_UNORM ||
+                     encoding == CP_COLOR_B8G8R8A8_UNORM ||
+                     encoding == CP_COLOR_R8G8B8A8_SRGB ||
+                     encoding == CP_COLOR_B8G8R8A8_SRGB ||
+                     encoding == CP_COLOR_R8_UNORM || encoding == CP_COLOR_R8G8_UNORM ||
+                     encoding == CP_COLOR_A2B10G10R10_UNORM ||
+                     encoding == CP_COLOR_R16G16_UNORM;
+   float src[4], constants[4];
+   for (int c = 0; c < 4; ++c) {
+      src[c] = normalized ? fminf(1.0f, fmaxf(0.0f, input[c])) : input[c];
+      constants[c] = normalized ? fminf(1.0f, fmaxf(0.0f, b->constants[c])) : b->constants[c];
+   }
+   for (int c = 0; c < 4; ++c) {
+      if (!(b->colormask & (1u << c))) {
+         out[c] = dst[c];
+      } else if (!b->enable) {
+         out[c] = src[c];
+      } else {
+         uint32_t op = c == 3 ? b->alpha_func : b->rgb_func;
+         /* MIN and MAX compare unscaled source and destination values. */
+         if (op == CP_BLEND_MIN || op == CP_BLEND_MAX) {
+            out[c] = cp_blend_combine(op, src[c], dst[c]);
+            continue;
+         }
+         float sf = cp_blend_factor(c == 3 ? b->alpha_src_factor : b->rgb_src_factor,
+                                    src[c], src[3], dst[c], dst[3], constants, c);
+         float df = cp_blend_factor(c == 3 ? b->alpha_dst_factor : b->rgb_dst_factor,
+                                    src[c], src[3], dst[c], dst[3], constants, c);
+         out[c] = cp_blend_combine(op, src[c] * sf, dst[c] * df);
       }
-      float sfa = cp_blend_factor(b->alpha_src_factor, src[3], src[3], dst[3], dst[3]);
-      float dfa = cp_blend_factor(b->alpha_dst_factor, src[3], src[3], dst[3], dst[3]);
-      out[3] = cp_blend_combine(b->alpha_func, src[3] * sfa, dst[3] * dfa);
-
-      /* Channels masked out keep the destination value. */
-      for (int c = 0; c < 4; c++) {
-         if (!(b->colormask & (1u << c)))
-            out[c] = dst[c];
-      }
-   } else {
-      for (int c = 0; c < 4; c++)
-         out[c] = (b->colormask & (1u << c)) ? src[c] : dst[c];
    }
 }
 
@@ -1141,8 +1161,37 @@ cp_fs_writeback_one(const struct cp_fs_writeback_args &args, uint32_t i)
     * src/cudavk/tests/cpvk_blend_depth_write.c. The interpolator's
     * gl_FragCoord.z is the same window depth, so take it from there.
     */
-   if (args.depth_write && args.depthbuf &&
-       (args.visbuf || args.depth_from_frag_coord)) {
+   if (args.depth_output && args.depthbuf) {
+      const char *row = (const char *)(uintptr_t)args.fs_out +
+                        (size_t)i * args.fs_out_stride;
+      float z = ((const float4 *)row)[args.depth_output - 1].x;
+      uint32_t key = cp_float_to_sortable_uint(z);
+      uint32_t *depth = (uint32_t *)(uintptr_t)args.depthbuf;
+      for (uint32_t sm = 0; sm < samples; ++sm) {
+         if (!(cov & (1u << sm)))
+            continue;
+         size_t at = (size_t)sm * plane + pixel;
+         uint32_t prev = depth[at];
+         bool pass;
+         switch (args.depth_func) {
+         case CP_FUNC_NEVER:    pass = false; break;
+         case CP_FUNC_LESS:     pass = key < prev; break;
+         case CP_FUNC_EQUAL:    pass = key == prev; break;
+         case CP_FUNC_LEQUAL:   pass = key <= prev; break;
+         case CP_FUNC_GREATER:  pass = key > prev; break;
+         case CP_FUNC_NOTEQUAL: pass = key != prev; break;
+         case CP_FUNC_GEQUAL:   pass = key >= prev; break;
+         default:               pass = true; break;
+         }
+         if (!pass)
+            cov &= ~(1u << sm);
+         else if (args.depth_write)
+            depth[at] = key;
+      }
+      if (!cov)
+         return;
+   } else if (args.depth_write && args.depthbuf &&
+              (args.visbuf || args.depth_from_frag_coord)) {
       uint32_t fc_key = 0;
       if (args.depth_from_frag_coord && args.frag_coord)
          fc_key = cp_float_to_sortable_uint(
@@ -1163,46 +1212,30 @@ cp_fs_writeback_one(const struct cp_fs_writeback_args &args, uint32_t i)
       }
    }
 
-   /*
-    * A depth-only pass reaches this kernel for the depth commit above and has
-    * nowhere to put a colour. Everything below dereferences `color_out`, so
-    * leave before any of it does.
-    */
-   if (!args.color_out)
-      return;
+   /* Coverage, discard and depth are shared by all outputs. The slot is
+    * the packed shader index and each view has its own sample planes. */
+   for (uint32_t t = 0; t < args.num_colors; ++t) {
+      const cp_color_writeback &target = args.colors[t];
+      const float4 *fs_out =
+         (const float4 *)((const char *)(uintptr_t)args.fs_out +
+                          (size_t)i * args.fs_out_stride) + target.slot;
+      float src[4] = { fs_out->x, fs_out->y, fs_out->z, fs_out->w };
+      uint32_t bpp = cp_bytes_per_pixel(target.encoding);
 
-   const float4 *fs_out =
-      (const float4 *)((const char *)(uintptr_t)args.fs_out +
-                       (size_t)i * args.fs_out_stride);
-   float src[4] = { fs_out->x, fs_out->y, fs_out->z, fs_out->w };
-
-   uint32_t bpp;
-   bpp = cp_bytes_per_pixel(args.color_encoding);
-   /*
-    * The shader ran once for the pixel, so every sample it covers takes the
-    * same colour — that is what per-fragment shading means. Blending reads and
-    * writes each sample's own plane, so a fragment covering two of four
-    * samples blends into two of them and the resolve weights it accordingly.
-    */
-   for (uint32_t sm = 0; sm < samples; sm++) {
-   if (!(cov & (1u << sm)))
-      continue;
-   void *dst_ptr = (char *)(uintptr_t)args.color_out +
-      (size_t)sm * args.sample_stride + (size_t)pixel * bpp;
-
-   float out[4];
-   /* The destination is only read when the equation needs it — an unblended,
-    * unmasked write does not, and that is the common case. */
-   if (args.blend.enable || args.blend.colormask != 0xF) {
-      float dst[4];
-      cp_load_dst(dst_ptr, args.color_encoding, dst);
-      cp_blend_resolve(&args.blend, src, dst, out);
-   } else {
-      for (int c = 0; c < 4; c++)
-         out[c] = src[c];
-   }
-
-   cp_store_dst(dst_ptr, args.color_encoding, out);
+      for (uint32_t sm = 0; sm < samples; sm++) {
+         if (!(cov & (1u << sm)))
+            continue;
+         void *dst_ptr = (char *)(uintptr_t)target.address +
+            (size_t)sm * target.sample_stride + (size_t)pixel * bpp;
+         if (args.blend.enable || args.blend.colormask != 0xF) {
+            float dst[4], out[4];
+            cp_load_dst(dst_ptr, target.encoding, dst);
+            cp_blend_resolve(&args.blend, target.encoding, src, dst, out);
+            cp_store_dst(dst_ptr, target.encoding, out);
+         } else {
+            cp_store_dst(dst_ptr, target.encoding, src);
+         }
+      }
    }
 }
 
@@ -1229,6 +1262,8 @@ cp_fs_writeback(struct cp_fs_writeback_args args)
    uint32_t limit = args.pixel_counter
       ? *(const uint32_t *)(uintptr_t)args.pixel_counter
       : args.num_pixels;
+   if (limit > args.num_pixels)
+      limit = args.num_pixels;
 #if CP_PDL >= 3
    uint32_t first = blockIdx.x * blockDim.x + threadIdx.x;
    uint32_t stride = gridDim.x * blockDim.x;
@@ -1344,7 +1379,7 @@ cp_abuf_composite(struct cp_abuf_composite_args args)
       float src[4] = { fs_out->x, fs_out->y, fs_out->z, fs_out->w };
 
       float out[4];
-      cp_blend_resolve(&args.blend, src, dst, out);
+      cp_blend_resolve(&args.blend, args.color_encoding, src, dst, out);
 
       /* Quantise exactly where the peel loop quantises: through the
        * attachment's encoding, into 16 bytes of stack rather than into the

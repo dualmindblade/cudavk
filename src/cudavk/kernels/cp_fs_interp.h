@@ -228,6 +228,12 @@ cp_interp_pixel_prepared(struct cp_fs_interp_args *args, uint32_t tri_id,
       if (src >= 0) {
          const float4 *a0 = (const float4 *)(vs_out +
             (size_t)src * 16);
+         /* Floating point arithmetic destroys flat integer payloads,
+          * including texture array layers, material IDs and packed flags. */
+         if (args->flat_inputs & (1u << i)) {
+            *(float4 *)(fs_in + i * 16) = *a0;
+            continue;
+         }
          const float4 *a1 = (const float4 *)(vs_out +
             (size_t)tri->vidx1 * args->vs_out_stride + src * 16);
          const float4 *a2 = (const float4 *)(vs_out +

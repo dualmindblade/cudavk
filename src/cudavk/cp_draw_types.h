@@ -16,12 +16,17 @@
 #include "util/format/u_formats.h"
 #include "util/mesa-blake3.h"
 #include "compiler/shader_enums.h"
+#include "kernels/cp_rast_types.h"
 
 struct cp_draw_call {
    enum mesa_prim mode;
    unsigned index_size;             /* 0, 1, 2 or 4 bytes */
    unsigned instance_count;
    unsigned start_instance;
+   /* Offsets within one logical draw when the clip arena needs several
+    * launches. FirstVertex and BaseInstance stay at their original values. */
+   unsigned instance_offset;
+   unsigned primitive_offset;
    bool has_user_indices;
    /* The index buffer, already resolved to something a kernel can read.
     * Under Gallium this was a pipe_resource the pipeline had to unwrap. */
@@ -109,13 +114,17 @@ struct cp_viewport_state {
  * texture identity and format: see cp_draw_types.h's note on why the key did
  * not move with the fields.
  */
+struct cp_color_attachment {
+   void *data;
+   int encoding;                    /* enum cp_color_encoding */
+   unsigned sample_stride;
+   uint64_t texture_cookie;          /* image identity for cache invalidation */
+};
+
 struct cp_fb_desc {
    unsigned width, height;
    unsigned nr_cbufs;
-   void *color;                     /* base address, NULL for depth-only */
-   int color_encoding;              /* enum cp_color_encoding, -1 = unsupported */
-   unsigned color_sample_stride;
-   uint64_t texture_cookie;          /* native cpvk_image_view, Gallium zero */
+   struct cp_color_attachment colors[CP_MAX_COLOR_ATTACHMENTS];
    bool has_zs;
 };
 

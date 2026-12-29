@@ -17,6 +17,16 @@ main(void)
    uint32_t count = 1;
    VkPhysicalDevice physical;
    CHECK(vkEnumeratePhysicalDevices(instance, &count, &physical));
+   VkPhysicalDeviceMaintenance3Properties m3 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES };
+   VkPhysicalDeviceProperties2 props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &m3 };
+   vkGetPhysicalDeviceProperties2(physical, &props);
+   if (m3.maxPerSetDescriptors < props.properties.limits.maxPerStageResources) {
+      fprintf(stderr, "maxPerSetDescriptors %u cannot hold one stage (%u)\n",
+              m3.maxPerSetDescriptors, props.properties.limits.maxPerStageResources);
+      return 1;
+   }
    float priority = 1.0f;
    VkDeviceQueueCreateInfo qci = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,

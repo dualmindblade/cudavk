@@ -379,8 +379,9 @@ print_features(VkFormatFeatureFlags f)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
+   const int shadow = argc > 1 && !strcmp(argv[1], "--shadow");
    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
                              .apiVersion = VK_API_VERSION_1_3 };
    VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -544,6 +545,15 @@ main(void)
    smi.codeSize = sizeof(fragz_spv); smi.pCode = fragz_spv;
    CHECK(vkCreateShaderModule(dev, &smi, NULL, &fz));
    smi.codeSize = sizeof(samp_spv); smi.pCode = samp_spv;
+   uint32_t shadow_spv[2048];
+   if (shadow) {
+      FILE *file = fopen("shadow.frag.spv", "rb");
+      if (!file) return 1;
+      smi.codeSize = fread(shadow_spv, 1, sizeof(shadow_spv), file);
+      if (!smi.codeSize || !feof(file)) return 1;
+      fclose(file);
+      smi.pCode = shadow_spv;
+   }
    CHECK(vkCreateShaderModule(dev, &smi, NULL, &ft));
 
    /* One combined image sampler in the fragment stage, and a vec2 of push
@@ -658,7 +668,7 @@ main(void)
       .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
       .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
       .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-      .compareEnable = VK_FALSE, .maxLod = 0.25f,
+      .compareEnable = shadow, .compareOp = VK_COMPARE_OP_LESS_OR_EQUAL, .maxLod = 0.25f,
       .borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE };
    VkSampler samp_nearest, samp_linear = VK_NULL_HANDLE;
    CHECK(vkCreateSampler(dev, &sci, NULL, &samp_nearest));
@@ -907,6 +917,36 @@ main(void)
     * three and fails .r, which is the point: the missing decode is invisible
     * in every component except the one that carries the value.
     */
+   if (shadow) {
+      /* Compare each depth before filtering. The half-texel shift must
+       * produce a half-lit boundary on this ramp, even though comparing
+       * an already interpolated depth would return a binary answer. */
+      unsigned half_lit = 0;
+      for (unsigned y = 0; y < H; ++y) {
+         for (unsigned x = 0; x < W; ++x) {
+            unsigned i = y * W + x;
+            unsigned j = x + 1 == W ? i : i + 1;
+            float a = depth[i] / 65535.0 >= 0.0625;
+            float b = depth[j] / 65535.0 >= 0.0625;
+            float pcf = (a + b) * 0.5f;
+            half_lit += a != b;
+            for (unsigned c = 0; c < 2; ++c) {
+               if (!(fabs(nearest[4*i+c] - a) < 0.0001) ||
+                   (run_linear && !(fabs(linear[4*i+c] - pcf) < 0.001))) {
+                  if (failures++ < 4)
+                     fprintf(stderr, "shadow [%u,%u].%u: %.6f != %.6f, PCF %.6f != %.6f\n",
+                             x, y, c, nearest[4*i+c], a,
+                             run_linear ? linear[4*i+c] : -1.0, pcf);
+               }
+            }
+         }
+      }
+      if (!half_lit)
+         failures++;
+      printf("D16 compare ramp, linear=%d, boundary pixels=%u\n",
+             run_linear, half_lit);
+      goto cleanup;
+   }
    const double tol = TOL_SAMPLED_LSB / 65535.0;
    double worst_r = 0.0;
    unsigned worst_x = 0, worst_y = 0;
@@ -990,6 +1030,7 @@ main(void)
    /* ---- end LINEAR ARM ---- */
    /* ------------------------------------------------------------------ */
 
+cleanup:
    free(depth);
    free(fragz);
    free(nearest);

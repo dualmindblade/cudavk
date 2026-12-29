@@ -157,7 +157,7 @@ cpvk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * is the same paired-submit convention every timing number here uses. */
    cp_smallop_hit(__FILE__, __LINE__, CP_SMALLOP_SUBMIT, 0);
 
-   if (atomic_load_explicit(&dev->device_lost, memory_order_acquire))
+   if (dev->renderer.device_fatal || atomic_load_explicit(&dev->device_lost, memory_order_acquire))
       return vk_error(dev, VK_ERROR_DEVICE_LOST);
 
    CPVK_CTX_SCOPE(dev);
@@ -348,7 +348,7 @@ cpvk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
             break;
          }
          }
-         if (atomic_load_explicit(&dev->device_lost, memory_order_acquire))
+         if (dev->renderer.device_fatal || atomic_load_explicit(&dev->device_lost, memory_order_acquire))
             return cpvk_submit_abort(dev,
                vk_error(dev, VK_ERROR_DEVICE_LOST));
       }
@@ -362,7 +362,7 @@ cpvk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * recorded below is what the queue reports completion on. */
    if (cp_upload_flush(&dev->renderer) != CUDA_SUCCESS)
       return cpvk_submit_abort(dev, vk_error(dev, VK_ERROR_DEVICE_LOST));
-   if (atomic_load_explicit(&dev->device_lost, memory_order_acquire))
+   if (dev->renderer.device_fatal || atomic_load_explicit(&dev->device_lost, memory_order_acquire))
       return cpvk_submit_abort(dev, vk_error(dev, VK_ERROR_DEVICE_LOST));
    dev->prev_draw = NULL;
    dev->prev_scope = NULL;

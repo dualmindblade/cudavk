@@ -271,6 +271,7 @@ if dep_vulkan_loader.found()
     'cpvk_tex3d',
     'cpvk_texgrad',
     'cpvk_tri',
+    'cpvk_mrt',
     'cpvk_ubo',
     'cpvk_uint_attachment',
     'cpvk_unorm16_attachment',
@@ -284,12 +285,22 @@ if dep_vulkan_loader.found()
     'batch.frag',
     'batch.vert',
     'colour.frag',
+    'depth.frag',
     'cubedir.frag',
     'cubelod.frag',
     'cubesph.frag',
     'lod.frag',
     'lodimp.frag',
     'mesh.vert',
+    'mrt.frag',
+    'constant.frag',
+    'derivatives.frag',
+    'coverage.vert',
+    'regions.frag',
+    'window.frag',
+    'split.vert',
+    'split.frag',
+    'shadow.frag',
     'push.vert',
     'tex.frag',
     'tex.vert',
@@ -318,6 +329,31 @@ if dep_vulkan_loader.found()
          is_parallel : false,
          workdir : meson.current_build_dir(),
          depends : [libvulkan_cudavk, cpvk_devenv_icd] + cpvk_fixtures)
+    if test_name == 'cpvk_mrt'
+      foreach mode : ['split', 'sparse', 'derivatives', 'constant', 'dynamic',
+                      'dense', 'dense_classic', 'window', 'window_classic']
+        test('cpvk_mrt_' + mode, test_exe, args : [mode],
+             suite : 'cudavk', env : cpvk_test_env, timeout : 120,
+             is_parallel : false, workdir : meson.current_build_dir(),
+             depends : [libvulkan_cudavk, cpvk_devenv_icd] + cpvk_fixtures)
+      endforeach
+    endif
+    if test_name == 'cpvk_tex'
+      test('cpvk_regions', test_exe, args : ['--regions'],
+           suite : 'cudavk', env : cpvk_test_env, timeout : 120,
+           is_parallel : false, workdir : meson.current_build_dir(),
+           depends : [libvulkan_cudavk, cpvk_devenv_icd] + cpvk_fixtures)
+      test('cpvk_mutable_regions', test_exe, args : ['--mutable-regions'],
+           suite : 'cudavk', env : cpvk_test_env, timeout : 120,
+           is_parallel : false, workdir : meson.current_build_dir(),
+           depends : [libvulkan_cudavk, cpvk_devenv_icd] + cpvk_fixtures)
+    endif
+    if test_name == 'cpvk_d16_sampled'
+      test('cpvk_shadow', test_exe, args : ['--shadow'],
+           suite : 'cudavk', env : cpvk_test_env, timeout : 120,
+           is_parallel : false, workdir : meson.current_build_dir(),
+           depends : [libvulkan_cudavk, cpvk_devenv_icd] + cpvk_fixtures)
+    endif
     if test_name == 'cpvk_sampler_two_bindings'
       cpvk_texture_cache_test_exe = test_exe
     endif
@@ -391,6 +427,17 @@ if dep_vulkan_loader.found()
   test('cpvk_texture_cache_fault_gate', prog_python,
        args : [files('tests/cpvk_texture_cache_fault_gate.py'),
                cpvk_texture_cache_test_exe],
+       suite : 'cudavk', env : cpvk_test_env, timeout : 120,
+       is_parallel : false,
+       depends : [libvulkan_cudavk, cpvk_devenv_icd])
+  cpvk_sampler_windows = executable(
+    'cpvk_sampler_windows', files('tests/cpvk_sampler_two_bindings.c'),
+    dependencies : dep_vulkan_loader,
+    c_args : ['-Wno-error=missing-prototypes', '-DCPVK_WINDOWED'],
+    build_by_default : false)
+  test('cpvk_texture_cache_windows', prog_python,
+       args : [files('tests/cpvk_texture_cache_purge_gate.py'),
+               cpvk_sampler_windows],
        suite : 'cudavk', env : cpvk_test_env, timeout : 120,
        is_parallel : false,
        depends : [libvulkan_cudavk, cpvk_devenv_icd])

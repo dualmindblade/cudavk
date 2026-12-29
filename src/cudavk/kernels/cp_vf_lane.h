@@ -173,7 +173,7 @@ cp_vf_lane_ids(const struct cp_vertex_fetch_args *ap, uint32_t v,
 
       instance_id = 0;
       if (verts_per_instance) {
-         instance_id = local / verts_per_instance;
+         instance_id = ap->instance_offset + local / verts_per_instance;
          local = local % verts_per_instance;
       }
 

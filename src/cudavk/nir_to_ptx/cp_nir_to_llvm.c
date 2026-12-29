@@ -690,6 +690,120 @@ warn_placeholder_once(const char *what, const char *name)
            what, name);
 }
 
+/* A helper lane still executes after discard (emit_terminate records a
+ * mask), but an actual branch may leave some neighbours inactive. A warp
+ * shuffle must never wait for those lanes. Undefined derivatives on an
+ * incomplete quad get a local fallback when the partner is absent. */
+static LLVMValueRef
+cp_quad_active(struct ntl_context *ctx, LLVMValueRef quad_base)
+{
+   LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx->llvm_ctx);
+   LLVMTypeRef ft = LLVMFunctionType(i32, NULL, 0, false);
+   char asm_code[] = "activemask.b32 $0;";
+   char constraints[] = "=r";
+   LLVMValueRef op = LLVMGetInlineAsm(ft, asm_code, sizeof(asm_code) - 1,
+      constraints, sizeof(constraints) - 1, true, false, LLVMInlineAsmDialectATT, false);
+   LLVMValueRef active = LLVMBuildCall2(ctx->builder, ft, op, NULL, 0, "active");
+   LLVMValueRef quad = LLVMBuildShl(ctx->builder, LLVMConstInt(i32, 15, false),
+                                    quad_base, "quad_mask");
+   return LLVMBuildAnd(ctx->builder, quad, active, "quad_active");
+}
+
+static LLVMValueRef
+cp_lane_active(struct ntl_context *ctx, LLVMValueRef mask, LLVMValueRef lane)
+{
+   LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx->llvm_ctx);
+   LLVMValueRef bit = LLVMBuildShl(ctx->builder, LLVMConstInt(i32, 1, false), lane, "");
+   return LLVMBuildICmp(ctx->builder, LLVMIntNE,
+      LLVMBuildAnd(ctx->builder, mask, bit, ""), LLVMConstNull(i32), "");
+}
+
+static LLVMValueRef
+cp_quad_derivative(struct ntl_context *ctx, LLVMValueRef value, bool y)
+{
+   LLVMTypeRef f32 = LLVMFloatTypeInContext(ctx->llvm_ctx);
+   LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx->llvm_ctx);
+   LLVMValueRef tid = emit_local_invocation_id(ctx, 0);
+   LLVMValueRef quad_base = LLVMBuildAnd(ctx->builder, tid,
+                                         LLVMConstInt(i32, 28, false), "");
+   LLVMValueRef mask = cp_quad_active(ctx, quad_base);
+   LLVMValueRef delta = LLVMConstInt(i32, y ? 2 : 1, false);
+   LLVMValueRef lane = LLVMBuildAnd(ctx->builder, tid, LLVMConstInt(i32, 31, false), "");
+   LLVMValueRef partner = LLVMBuildXor(ctx->builder, lane, delta, "");
+   LLVMValueRef distance = LLVMBuildSelect(ctx->builder,
+      cp_lane_active(ctx, mask, partner), delta, LLVMConstNull(i32), "");
+   LLVMTypeRef params[] = { i32, f32, i32, i32 };
+   LLVMTypeRef fn_type = LLVMFunctionType(f32, params, 4, false);
+   LLVMValueRef fn = LLVMGetNamedFunction(ctx->module,
+                                          "llvm.nvvm.shfl.sync.bfly.f32");
+   if (!fn)
+      fn = LLVMAddFunction(ctx->module, "llvm.nvvm.shfl.sync.bfly.f32",
+                           fn_type);
+   LLVMValueRef args[] = {
+      mask, value, distance,
+      LLVMConstInt(i32, 0x1c1f, false),
+   };
+   LLVMValueRef peer = LLVMBuildCall2(ctx->builder, fn_type, fn, args, 4,
+                                      y ? "qy" : "qx");
+   LLVMValueRef high = LLVMBuildICmp(ctx->builder, LLVMIntNE,
+      LLVMBuildAnd(ctx->builder, tid, LLVMConstInt(i32, y ? 2 : 1, false), ""),
+      LLVMConstInt(i32, 0, false), "");
+   LLVMValueRef low_delta = LLVMBuildFSub(ctx->builder, peer, value, "");
+   LLVMValueRef high_delta = LLVMBuildFSub(ctx->builder, value, peer, "");
+   return LLVMBuildSelect(ctx->builder, high, high_delta, low_delta,
+                          y ? "ddy" : "ddx");
+}
+
+/* The rasterizer shades 2x2 quads in row-major groups of four lanes.
+ * Coarse derivatives use the upper left lane's pair across the whole quad.
+ * The same mask works at the end of a partially populated warp. */
+static LLVMValueRef
+cp_emit_derivative(struct ntl_context *ctx, nir_intrinsic_instr *instr)
+{
+   bool y = instr->intrinsic == nir_intrinsic_ddy ||
+            instr->intrinsic == nir_intrinsic_ddy_fine ||
+            instr->intrinsic == nir_intrinsic_ddy_coarse;
+   bool coarse = instr->intrinsic == nir_intrinsic_ddx_coarse ||
+                 instr->intrinsic == nir_intrinsic_ddy_coarse;
+   LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx->llvm_ctx);
+   LLVMTypeRef f32 = LLVMFloatTypeInContext(ctx->llvm_ctx);
+   unsigned n = instr->def.num_components;
+   LLVMTypeRef elem = get_float_type(ctx, instr->def.bit_size);
+   LLVMValueRef src = get_src(ctx, &instr->src[0]);
+   LLVMValueRef result = n == 1 ? NULL : LLVMGetUndef(LLVMVectorType(elem, n));
+   for (unsigned i = 0; i < n; ++i) {
+      LLVMValueRef index = LLVMConstInt(i32, i, false);
+      LLVMValueRef v = n == 1 ? src : LLVMBuildExtractElement(ctx->builder, src, index, "");
+      v = LLVMBuildBitCast(ctx->builder, v, elem, "");
+      if (elem != f32)
+         v = LLVMBuildFPCast(ctx->builder, v, f32, "");
+      LLVMValueRef d = cp_quad_derivative(ctx, v, y);
+      if (coarse) {
+         LLVMValueRef tid = emit_local_invocation_id(ctx, 0);
+         LLVMValueRef base = LLVMBuildAnd(ctx->builder, tid, LLVMConstInt(i32, 28, false), "");
+         LLVMValueRef mask = cp_quad_active(ctx, base);
+         LLVMValueRef own = LLVMBuildAnd(ctx->builder, tid, LLVMConstInt(i32, 3, false), "");
+         LLVMValueRef leader = LLVMBuildSelect(ctx->builder,
+            cp_lane_active(ctx, mask, base), LLVMConstNull(i32), own, "");
+         LLVMTypeRef params[] = {i32, f32, i32, i32};
+         LLVMTypeRef ft = LLVMFunctionType(f32, params, 4, false);
+         const char *name = "llvm.nvvm.shfl.sync.idx.f32";
+         LLVMValueRef fn = LLVMGetNamedFunction(ctx->module, name);
+         if (!fn)
+            fn = LLVMAddFunction(ctx->module, name, ft);
+         LLVMValueRef args[] = {mask, d, leader,
+                                LLVMConstInt(i32, 0x1c1f, false)};
+         d = LLVMBuildCall2(ctx->builder, ft, fn, args, 4, "coarse");
+      }
+      if (elem != f32)
+         d = LLVMBuildFPCast(ctx->builder, d, elem, "");
+      if (n == 1)
+         return d;
+      result = LLVMBuildInsertElement(ctx->builder, result, d, index, "");
+   }
+   return result;
+}
+
 static void
 emit_intrinsic(struct ntl_context *ctx, nir_intrinsic_instr *instr)
 {
@@ -792,12 +906,7 @@ emit_intrinsic(struct ntl_context *ctx, nir_intrinsic_instr *instr)
    case nir_intrinsic_ddy_fine:
    case nir_intrinsic_ddx_coarse:
    case nir_intrinsic_ddy_coarse:
-      /* The fragment stage runs one thread per pixel with no quad neighbours,
-       * so a general derivative isn't available. Mip selection doesn't rely on
-       * this — it uses the varying derivatives computed during interpolation. */
-      set_ssa_def(ctx, &instr->def,
-                  LLVMConstNull(get_llvm_type(ctx, instr->def.bit_size,
-                                              instr->def.num_components)));
+      set_ssa_def(ctx, &instr->def, cp_emit_derivative(ctx, instr));
       break;
    case nir_intrinsic_load_front_face: {
       /*
@@ -1752,20 +1861,9 @@ build_scalar_only(struct ntl_context *ctx,
    return result;
 }
 
-/*
- * A NIR value of bit_size 1 in the shapes this file produces it in.
- *
- * There is more than one. Every comparison below zero-extends LLVM's `i1` to
- * `i32`, because everything that consumes a boolean here -- bcsel, b2f32,
- * b2i32 -- asks only whether it is non-zero, and an `i32` is what the rest of
- * the value flow is already carrying. nir_load_const emits a real `i1`. Both
- * are correct for a consumer that tests against zero and neither is correct
- * for a bitwise operator, which is what NIR's *logical* operators on booleans
- * are: `inot` of a 1-bit value is `!`, not `~`, and a 32-bit NOT of the 1 a
- * comparison produced is 0xfffffffe -- still non-zero, so still true.
- *
- * Reduce to `i1` first and the width stops mattering.
- */
+/* Keep NIR 1-bit data as LLVM i1 through comparisons, logic, selects
+ * and registers. In particular a 32-bit store into an i1 alloca overwrites
+ * adjacent data, and an i32 arm cannot be selected against an i1 load. */
 static LLVMValueRef
 to_bool_i1(struct ntl_context *ctx, LLVMValueRef v)
 {
@@ -1780,17 +1878,8 @@ to_bool_i1(struct ntl_context *ctx, LLVMValueRef v)
    return LLVMBuildICmp(ctx->builder, LLVMIntNE, v, LLVMConstNull(t), "");
 }
 
-/*
- * inot, iand, ior and ixor on a bit_size-1 destination: !, &&, || and ^^.
- *
- * The result is widened back to the zero-extended `i32` every comparison in
- * this file hands out, so one representation leaves emit_alu() no matter which
- * of the two came in, and a later `iand` cannot be given an `i1` and an `i32`
- * to combine.
- */
 static LLVMValueRef
-build_bool_logic(struct ntl_context *ctx, nir_op op, LLVMValueRef *src,
-                 unsigned num_comp)
+build_bool_logic(struct ntl_context *ctx, nir_op op, LLVMValueRef *src)
 {
    LLVMValueRef a = to_bool_i1(ctx, src[0]);
    LLVMValueRef r;
@@ -1810,7 +1899,7 @@ build_bool_logic(struct ntl_context *ctx, nir_op op, LLVMValueRef *src,
       break;
    }
 
-   return LLVMBuildZExt(ctx->builder, r, get_llvm_type(ctx, 32, num_comp), "");
+   return r;
 }
 
 static void
@@ -1883,35 +1972,33 @@ emit_alu(struct ntl_context *ctx, nir_alu_instr *instr)
 
    LLVMValueRef result = NULL;
 
-   /* For float ops, ensure sources are float-typed (bitcast from int if needed) */
-   /* Values live in integer registers regardless of what they represent, so
-    * float operations have to reinterpret their sources first. NIR already
-    * records the type each operand is consumed as — use that rather than
-    * guessing from the opcode, so every float op is covered. */
+   /* NIR values are untyped bits. Swizzling a float (for example a
+    * sampled depth) and masking its sign bit can feed an LLVM float into
+    * iand. Reinterpret the lanes in *both* directions at their use site.
+    * Keep booleans in their current representation for build_bool_logic. */
    for (unsigned i = 0; i < nir_op_infos[instr->op].num_inputs; i++) {
-      if (nir_alu_type_get_base_type(nir_op_infos[instr->op].input_types[i]) !=
-          nir_type_float)
+      if (!src[i])
          continue;
-      {
-         if (src[i] && LLVMGetTypeKind(LLVMTypeOf(src[i])) == LLVMIntegerTypeKind) {
-            unsigned w = LLVMGetIntTypeWidth(LLVMTypeOf(src[i]));
-            LLVMTypeRef ft = (w == 64) ? LLVMDoubleTypeInContext(ctx->llvm_ctx) :
-                             (w == 16) ? LLVMHalfTypeInContext(ctx->llvm_ctx) :
-                                         LLVMFloatTypeInContext(ctx->llvm_ctx);
-            src[i] = LLVMBuildBitCast(ctx->builder, src[i], ft, "");
-         } else if (src[i] &&
-                    LLVMGetTypeKind(LLVMTypeOf(src[i])) == LLVMVectorTypeKind &&
-                    LLVMGetTypeKind(LLVMGetElementType(LLVMTypeOf(src[i]))) ==
-                       LLVMIntegerTypeKind) {
-            LLVMTypeRef elem = LLVMGetElementType(LLVMTypeOf(src[i]));
-            unsigned w = LLVMGetIntTypeWidth(elem);
-            LLVMTypeRef ft = (w == 64) ? LLVMDoubleTypeInContext(ctx->llvm_ctx) :
-                             (w == 16) ? LLVMHalfTypeInContext(ctx->llvm_ctx) :
-                                         LLVMFloatTypeInContext(ctx->llvm_ctx);
-            src[i] = LLVMBuildBitCast(ctx->builder, src[i],
-               LLVMVectorType(ft, LLVMGetVectorSize(LLVMTypeOf(src[i]))), "");
-         }
+      nir_alu_type input = nir_alu_type_get_base_type(
+         nir_op_infos[instr->op].input_types[i]);
+      LLVMTypeRef type = LLVMTypeOf(src[i]);
+      bool vector = LLVMGetTypeKind(type) == LLVMVectorTypeKind;
+      LLVMTypeRef elem = vector ? LLVMGetElementType(type) : type;
+      LLVMTypeKind kind = LLVMGetTypeKind(elem);
+      LLVMTypeRef target;
+      if (input == nir_type_float && kind == LLVMIntegerTypeKind) {
+         target = get_float_type(ctx, LLVMGetIntTypeWidth(elem));
+      } else if ((input == nir_type_int || input == nir_type_uint) &&
+                 (kind == LLVMHalfTypeKind || kind == LLVMFloatTypeKind ||
+                  kind == LLVMDoubleTypeKind)) {
+         target = get_llvm_type(ctx, kind == LLVMHalfTypeKind ? 16 :
+                                     kind == LLVMFloatTypeKind ? 32 : 64, 1);
+      } else {
+         continue;
       }
+      if (vector)
+         target = LLVMVectorType(target, LLVMGetVectorSize(type));
+      src[i] = LLVMBuildBitCast(ctx->builder, src[i], target, "");
    }
 
    switch (instr->op) {
@@ -2080,17 +2167,17 @@ emit_alu(struct ntl_context *ctx, nir_alu_instr *instr)
     */
    case nir_op_iand:
       result = instr->def.bit_size == 1
-         ? build_bool_logic(ctx, instr->op, src, num_comp)
+         ? build_bool_logic(ctx, instr->op, src)
          : LLVMBuildAnd(ctx->builder, src[0], src[1], "");
       break;
    case nir_op_ior:
       result = instr->def.bit_size == 1
-         ? build_bool_logic(ctx, instr->op, src, num_comp)
+         ? build_bool_logic(ctx, instr->op, src)
          : LLVMBuildOr(ctx->builder, src[0], src[1], "");
       break;
    case nir_op_ixor:
       result = instr->def.bit_size == 1
-         ? build_bool_logic(ctx, instr->op, src, num_comp)
+         ? build_bool_logic(ctx, instr->op, src)
          : LLVMBuildXor(ctx->builder, src[0], src[1], "");
       break;
    case nir_op_ishl:
@@ -2110,15 +2197,18 @@ emit_alu(struct ntl_context *ctx, nir_alu_instr *instr)
       break;
    case nir_op_inot:
       result = instr->def.bit_size == 1
-         ? build_bool_logic(ctx, instr->op, src, num_comp)
+         ? build_bool_logic(ctx, instr->op, src)
          : LLVMBuildNot(ctx->builder, src[0], "");
       break;
    case nir_op_u2f32:
-      result = LLVMBuildUIToFP(ctx->builder, src[0], get_float_type(ctx, 32), "");
+   case nir_op_i2f32: {
+      LLVMTypeRef f = get_float_type(ctx, 32);
+      LLVMTypeRef out = num_comp > 1 ? LLVMVectorType(f, num_comp) : f;
+      result = instr->op == nir_op_u2f32
+         ? LLVMBuildUIToFP(ctx->builder, src[0], out, "")
+         : LLVMBuildSIToFP(ctx->builder, src[0], out, "");
       break;
-   case nir_op_i2f32:
-      result = LLVMBuildSIToFP(ctx->builder, src[0], get_float_type(ctx, 32), "");
-      break;
+   }
    case nir_op_f2i32:
       result = LLVMBuildFPToSI(ctx->builder, src[0],
                                get_llvm_type(ctx, 32, num_comp), "");
@@ -2173,12 +2263,7 @@ emit_alu(struct ntl_context *ctx, nir_alu_instr *instr)
       break;
    case nir_op_bcsel:
    case nir_op_b32csel: {
-      LLVMValueRef cond_val = src[0];
-      if (LLVMGetTypeKind(LLVMTypeOf(cond_val)) != LLVMIntegerTypeKind ||
-          LLVMGetIntTypeWidth(LLVMTypeOf(cond_val)) != 1) {
-         cond_val = LLVMBuildICmp(ctx->builder, LLVMIntNE, cond_val,
-            LLVMConstNull(LLVMTypeOf(cond_val)), "");
-      }
+      LLVMValueRef cond_val = to_bool_i1(ctx, src[0]);
       /*
        * Ensure both branches have matching types -- NIR constant folding can
        * produce a bcsel with an i32 zero on one side and a float on the other.
@@ -2211,12 +2296,7 @@ emit_alu(struct ntl_context *ctx, nir_alu_instr *instr)
       break;
    }
    case nir_op_b2f32: {
-      LLVMValueRef cond_val = src[0];
-      if (LLVMGetTypeKind(LLVMTypeOf(cond_val)) != LLVMIntegerTypeKind ||
-          LLVMGetIntTypeWidth(LLVMTypeOf(cond_val)) != 1) {
-         cond_val = LLVMBuildICmp(ctx->builder, LLVMIntNE, cond_val,
-            LLVMConstNull(LLVMTypeOf(cond_val)), "");
-      }
+      LLVMValueRef cond_val = to_bool_i1(ctx, src[0]);
       {
          /* Float, not the integer get_llvm_type() gives for a 32-bit value:
           * LLVMConstReal on an integer type is invalid and segfaulted pbribl. */
@@ -2228,16 +2308,9 @@ emit_alu(struct ntl_context *ctx, nir_alu_instr *instr)
       }
       break;
    }
-   case nir_op_b2i32: {
-      LLVMValueRef cond_val = src[0];
-      if (LLVMGetTypeKind(LLVMTypeOf(cond_val)) != LLVMIntegerTypeKind ||
-          LLVMGetIntTypeWidth(LLVMTypeOf(cond_val)) != 1) {
-         cond_val = LLVMBuildICmp(ctx->builder, LLVMIntNE, cond_val,
-            LLVMConstNull(LLVMTypeOf(cond_val)), "");
-      }
-      result = LLVMBuildZExt(ctx->builder, cond_val, i32, "");
+   case nir_op_b2i32:
+      result = LLVMBuildZExt(ctx->builder, to_bool_i1(ctx, src[0]), dst_type, "");
       break;
-   }
    case nir_op_vec2:
    case nir_op_vec3:
    case nir_op_vec4: {
@@ -2275,43 +2348,43 @@ emit_alu(struct ntl_context *ctx, nir_alu_instr *instr)
    }
    case nir_op_ilt:
       result = LLVMBuildICmp(ctx->builder, LLVMIntSLT, src[0], src[1], "");
-      result = LLVMBuildZExt(ctx->builder, result, get_llvm_type(ctx, bit_size, 1), "");
+      result = LLVMBuildZExt(ctx->builder, result, dst_type, "");
       break;
    case nir_op_ige:
       result = LLVMBuildICmp(ctx->builder, LLVMIntSGE, src[0], src[1], "");
-      result = LLVMBuildZExt(ctx->builder, result, get_llvm_type(ctx, bit_size, 1), "");
+      result = LLVMBuildZExt(ctx->builder, result, dst_type, "");
       break;
    case nir_op_uge:
       result = LLVMBuildICmp(ctx->builder, LLVMIntUGE, src[0], src[1], "");
-      result = LLVMBuildZExt(ctx->builder, result, get_llvm_type(ctx, bit_size, 1), "");
+      result = LLVMBuildZExt(ctx->builder, result, dst_type, "");
       break;
    case nir_op_ult:
       result = LLVMBuildICmp(ctx->builder, LLVMIntULT, src[0], src[1], "");
-      result = LLVMBuildZExt(ctx->builder, result, get_llvm_type(ctx, bit_size, 1), "");
+      result = LLVMBuildZExt(ctx->builder, result, dst_type, "");
       break;
    case nir_op_ieq:
       result = LLVMBuildICmp(ctx->builder, LLVMIntEQ, src[0], src[1], "");
-      result = LLVMBuildZExt(ctx->builder, result, get_llvm_type(ctx, bit_size, 1), "");
+      result = LLVMBuildZExt(ctx->builder, result, dst_type, "");
       break;
    case nir_op_ine:
       result = LLVMBuildICmp(ctx->builder, LLVMIntNE, src[0], src[1], "");
-      result = LLVMBuildZExt(ctx->builder, result, get_llvm_type(ctx, bit_size, 1), "");
+      result = LLVMBuildZExt(ctx->builder, result, dst_type, "");
       break;
    case nir_op_flt:
       result = LLVMBuildFCmp(ctx->builder, LLVMRealOLT, src[0], src[1], "");
-      result = LLVMBuildZExt(ctx->builder, result, get_llvm_type(ctx, 32, 1), "");
+      result = LLVMBuildZExt(ctx->builder, result, dst_type, "");
       break;
    case nir_op_fge:
       result = LLVMBuildFCmp(ctx->builder, LLVMRealOGE, src[0], src[1], "");
-      result = LLVMBuildZExt(ctx->builder, result, get_llvm_type(ctx, 32, 1), "");
+      result = LLVMBuildZExt(ctx->builder, result, dst_type, "");
       break;
    case nir_op_feq:
       result = LLVMBuildFCmp(ctx->builder, LLVMRealOEQ, src[0], src[1], "");
-      result = LLVMBuildZExt(ctx->builder, result, get_llvm_type(ctx, 32, 1), "");
+      result = LLVMBuildZExt(ctx->builder, result, dst_type, "");
       break;
    case nir_op_fneu:
       result = LLVMBuildFCmp(ctx->builder, LLVMRealUNE, src[0], src[1], "");
-      result = LLVMBuildZExt(ctx->builder, result, get_llvm_type(ctx, 32, 1), "");
+      result = LLVMBuildZExt(ctx->builder, result, dst_type, "");
       break;
    default:
       /* Same trap as the intrinsics: undef propagates silently and can fold a
@@ -2556,38 +2629,6 @@ cp_float_component(struct ntl_context *ctx, LLVMValueRef value, unsigned comp)
    return value;
 }
 
-static LLVMValueRef
-cp_quad_derivative(struct ntl_context *ctx, LLVMValueRef value, bool y)
-{
-   LLVMTypeRef f32 = LLVMFloatTypeInContext(ctx->llvm_ctx);
-   LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx->llvm_ctx);
-   LLVMValueRef tid = emit_local_invocation_id(ctx, 0);
-   LLVMValueRef quad_base = LLVMBuildAnd(ctx->builder, tid,
-                                         LLVMConstInt(i32, 28, false), "");
-   LLVMValueRef mask = LLVMBuildShl(ctx->builder,
-      LLVMConstInt(i32, 15, false), quad_base, "quad_mask");
-   LLVMTypeRef params[] = { i32, f32, i32, i32 };
-   LLVMTypeRef fn_type = LLVMFunctionType(f32, params, 4, false);
-   LLVMValueRef fn = LLVMGetNamedFunction(ctx->module,
-                                          "llvm.nvvm.shfl.sync.bfly.f32");
-   if (!fn)
-      fn = LLVMAddFunction(ctx->module, "llvm.nvvm.shfl.sync.bfly.f32",
-                           fn_type);
-   LLVMValueRef args[] = {
-      mask, value, LLVMConstInt(i32, y ? 2 : 1, false),
-      LLVMConstInt(i32, 0x1c1f, false),
-   };
-   LLVMValueRef peer = LLVMBuildCall2(ctx->builder, fn_type, fn, args, 4,
-                                      y ? "qy" : "qx");
-   LLVMValueRef high = LLVMBuildICmp(ctx->builder, LLVMIntNE,
-      LLVMBuildAnd(ctx->builder, tid, LLVMConstInt(i32, y ? 2 : 1, false), ""),
-      LLVMConstInt(i32, 0, false), "");
-   LLVMValueRef low_delta = LLVMBuildFSub(ctx->builder, peer, value, "");
-   LLVMValueRef high_delta = LLVMBuildFSub(ctx->builder, value, peer, "");
-   return LLVMBuildSelect(ctx->builder, high, high_delta, low_delta,
-                          y ? "ddy" : "ddx");
-}
-
 /* One axis of the texture's base level, as a float, from the sampler's own
  * cp_tex_size(). Level 0 here is the view's base level, which is what the
  * shader's coordinates are normalised against. */
@@ -2824,7 +2865,7 @@ emit_tex(struct ntl_context *ctx, nir_tex_instr *tex)
    unsigned bs = tex->def.bit_size;
 
    LLVMValueRef tex_handle = NULL, samp_handle = NULL, coord = NULL;
-   LLVMValueRef explicit_lod = NULL;
+   LLVMValueRef explicit_lod = NULL, comparator = NULL;
    LLVMValueRef ddx = NULL, ddy = NULL;
    LLVMValueRef sampler_offset = NULL, texture_offset = NULL;
    for (unsigned i = 0; i < tex->num_srcs; i++) {
@@ -2850,6 +2891,9 @@ emit_tex(struct ntl_context *ctx, nir_tex_instr *tex)
          break;
       case nir_tex_src_texture_offset:
          texture_offset = get_src(ctx, &tex->src[i].src);
+         break;
+      case nir_tex_src_comparator:
+         comparator = get_src(ctx, &tex->src[i].src);
          break;
       case nir_tex_src_lod:
          explicit_lod = get_src(ctx, &tex->src[i].src);
@@ -2926,7 +2970,7 @@ emit_tex(struct ntl_context *ctx, nir_tex_instr *tex)
       return;
    }
 
-   /* Shadow compares, sparse samples and the gathers
+   /* Sparse samples and the gathers
     * cp_tex_gather_supported() refuses still have to produce a value even
     * though the sampler cannot serve them yet. It is the wrong value, so say
     * so -- once per operation, unconditionally, for the reason
@@ -3032,11 +3076,14 @@ emit_tex(struct ntl_context *ctx, nir_tex_instr *tex)
    /* float4 comes back as a struct of four floats under the NVPTX ABI. */
    LLVMTypeRef ret_type = LLVMStructTypeInContext(ctx->llvm_ctx,
       (LLVMTypeRef[]){ f32, f32, f32, f32 }, 4, false);
-   LLVMTypeRef param_types[] = { i64, i64, f32, f32, f32, f32, i32, i32 };
+   bool shadow = tex->is_shadow && comparator;
+   LLVMTypeRef param_types[] = { i64, i64, f32, f32, f32, f32, shadow ? f32 : i32, i32 };
    LLVMTypeRef fn_type = LLVMFunctionType(ret_type, param_types, 8, false);
 
    const char *sample_name = "cp_tex_sample";
-   if (flags & CP_TEX_GATHER)
+   if (shadow)
+      sample_name = "cp_tex_shadow";
+   else if (flags & CP_TEX_GATHER)
       sample_name = "cp_tex_gather";
    else if ((flags & CP_TEX_TARGET_MASK) == CP_TEX_3D &&
             !(flags & CP_TEX_FETCH))
@@ -3046,7 +3093,8 @@ emit_tex(struct ntl_context *ctx, nir_tex_instr *tex)
       fn = LLVMAddFunction(ctx->module, sample_name, fn_type);
 
    LLVMValueRef args[] = { tex_handle, samp_handle, c[0], c[1], c[2], lod_arg,
-                           LLVMConstInt(i32, (unsigned)coord_slot, true),
+                           shadow ? coerce_to_type(ctx, comparator, f32)
+                                  : LLVMConstInt(i32, (unsigned)coord_slot, true),
                            LLVMConstInt(i32, (unsigned)flags, true) };
    LLVMValueRef call = LLVMBuildCall2(ctx->builder, fn_type, fn, args, 8, "tex");
 
@@ -4133,8 +4181,12 @@ capture_io_locations(struct nir_shader *nir, struct cp_shader_binary *bin)
       unsigned slots = glsl_count_attribute_slots(var->type, false);
       for (unsigned s = 0; s < slots; s++) {
          unsigned slot = var->data.driver_location + s;
-         if (slot < CP_MAX_IO_SLOTS)
+         if (slot < CP_MAX_IO_SLOTS) {
             bin->in_location[slot] = var->data.location + s;
+            if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+                var->data.interpolation == INTERP_MODE_FLAT)
+               bin->flat_inputs |= 1u << slot;
+         }
       }
    }
 
@@ -5162,6 +5214,12 @@ cp_compile_nir_one(struct nir_shader *nir, int sm_major, int sm_minor,
       }
    }
    capture_io_locations(nir, bin);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && !nir->info.fs.early_fragment_tests) {
+      for (unsigned i = 0; i < MIN2(bin->nir_num_outputs, CP_MAX_IO_SLOTS); ++i) {
+         if (bin->out_location[i] == FRAG_RESULT_DEPTH)
+            bin->depth_output = i + 1;
+      }
+   }
 
    /* Shaders that sample textures, or that call one of the module's device
     * helpers, need it linked in; the rest load their PTX directly. */

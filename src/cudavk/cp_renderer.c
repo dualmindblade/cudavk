@@ -2840,7 +2840,8 @@ cp_build_vertex_refs(const struct cp_draw_call *info,
 
          unsigned draw_tris = cp_triangles_for_draw(info->mode, count);
 
-         for (unsigned tri = 0; tri < draw_tris; tri++) {
+         for (unsigned t = 0; t < draw_tris; t++) {
+            unsigned tri = info->primitive_offset + t;
             unsigned idx[3];
             if (info->mode == MESA_PRIM_POINTS) {
                /* Each point becomes a degenerate triangle: the rasterizer will
@@ -2854,9 +2855,11 @@ cp_build_vertex_refs(const struct cp_draw_call *info,
                idx[1] = tri + 1 + (tri & 1);
                idx[2] = tri + 2 - (tri & 1);
             } else if (info->mode == MESA_PRIM_TRIANGLE_FAN) {
-               idx[0] = 0;
-               idx[1] = tri + 1;
-               idx[2] = tri + 2;
+               /* Cyclic rotation preserves winding and puts Vulkan's
+                * first provoking vertex in slot zero for flat inputs. */
+               idx[0] = tri + 1;
+               idx[1] = tri + 2;
+               idx[2] = 0;
             } else {
                idx[0] = tri * 3 + 0;
                idx[1] = tri * 3 + 1;
@@ -2877,7 +2880,7 @@ cp_build_vertex_refs(const struct cp_draw_call *info,
                /* Zero-based, matching load_instance_id. The first instance
                 * offset belongs to attribute fetch, not to the shader's
                 * instance id. */
-               refs[out_tri * 3 + vi].instance = inst;
+               refs[out_tri * 3 + vi].instance = info->instance_offset + inst;
             }
             out_tri++;
          }
@@ -2939,6 +2942,7 @@ cp_fs_interp_setup(struct cp_context *cp, const struct cp_draw_state *state,
 {
    interp->num_samples = MAX2(scope->attachment_samples, 1u);
    interp->point_mode = info->mode == MESA_PRIM_POINTS;
+   interp->flat_inputs = fs->flat_inputs;
    interp->psiz_slot = cp_slot_for_location(state->vs->out_location,
                                             num_vs_outputs, VARYING_SLOT_PSIZ);
    /* gl_PointCoord is a fragment shader input that no vertex shader output
@@ -3225,10 +3229,13 @@ static void
 cp_texture_attachment_written(struct cp_context *cp,
                               const struct cp_fb_desc *fb)
 {
-   if (!fb || !fb->texture_cookie || !cp->dev->texture_cache_written)
+   if (!fb || !cp->dev->texture_cache_written)
       return;
-   cp->dev->texture_cache_written(cp->dev->texture_cache_private,
-                                  fb->texture_cookie, cp->stream);
+   for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
+      if (fb->colors[i].texture_cookie)
+         cp->dev->texture_cache_written(cp->dev->texture_cache_private,
+                                        fb->colors[i].texture_cookie, cp->stream);
+   }
 }
 
 /*
@@ -4004,7 +4011,6 @@ cp_fs_launch_prepared(struct cp_context *cp, struct cp_shader_binary *fs,
                                        fs_params, NULL);
       if (launched && fs_err == CUDA_SUCCESS)
          *launched = launch_kernel;
-      cp_texture_cache_unpin(cp);
       if (fs_err != CUDA_SUCCESS) {
          fprintf(stderr, "cudavk: fragment shader launch failed (%d)\n",
                  fs_err);
@@ -4065,8 +4071,10 @@ cp_fs_launch_shader(struct cp_context *cp, const struct cp_draw_state *state,
          *launched = NULL;
       return false;
    }
-   return cp_fs_launch_prepared(cp, fs, &prep, num_threads, ev_before,
-                                launched);
+   bool ok = cp_fs_launch_prepared(cp, fs, &prep, num_threads, ev_before,
+                                   launched);
+   cp_texture_cache_unpin(cp);
+   return ok;
 }
 
 /*
@@ -4111,6 +4119,7 @@ struct cp_shade_prep {
 
    unsigned num_fs_inputs, num_vs_outputs;
    unsigned max_pixels, fs_in_stride, fs_out_stride;
+   unsigned quad_count, quads_per_launch;
    CUdeviceptr pixel_list, counter, fs_in, fs_out, coverage, frag_coord;
    CUdeviceptr discard_mask, front_face, batch_rows, dbg_slot;
 
@@ -4180,13 +4189,26 @@ cp_shade_prepare(struct cp_context *cp, const struct cp_draw_state *state,
    unsigned num_vs_outputs = state->vs->nir_num_outputs
       ? state->vs->nir_num_outputs : 2;
 
-   /* Fragment shader I/O buffers are indexed by thread, and the shader is
-    * launched in whole blocks, so round up to keep the tail threads in
-    * bounds. */
-   /* Quads are emitted per triangle, so a block straddling a seam produces
-    * more than one. Boundary blocks are a minority; twice the pixel count is
-    * ample and anything past it is dropped rather than scribbling. */
-   unsigned max_pixels = ALIGN_POT(w * h, 256) * 2;
+   /* Each winning sample can belong to a distinct primitive. For each
+    * primitive represented in a 2x2 quad, even a one-pixel triangle, four
+    * lanes must run to supply derivatives. The old 2*w*h allocation could
+    * fill up. The atomic count kept growing, so the subsequent grid-stride
+    * shader and writeback read slots that were never reserved.
+    *
+    * Bound each dispatch by a range of complete screen quads. This covers
+    * every possible winner without allocating a worst-case frame of MSAA
+    * scratch. The cap bounds the largest 16-varying input array to 512 MiB.
+    */
+   const unsigned samples = MAX2(scope->attachment_samples, 1u);
+   uint64_t quads = (uint64_t)((w + 1u) / 2u) * ((h + 1u) / 2u);
+   if (!quads || quads > UINT32_MAX || samples > CP_MAX_SAMPLES) {
+      cp->device_fatal = true;
+      return false;
+   }
+   const unsigned lanes = 4u * 4u * samples;
+   prep->quad_count = (unsigned)quads;
+   prep->quads_per_launch = MIN2(prep->quad_count, (1u << 21) / lanes);
+   unsigned max_pixels = ALIGN_POT(prep->quads_per_launch * lanes, 256);
    unsigned fs_in_stride = MAX2(num_fs_inputs, 1u) * 16;
    unsigned fs_out_stride = MAX2(fs->nir_num_outputs, 1u) * 16;
 
@@ -4218,8 +4240,10 @@ cp_shade_prepare(struct cp_context *cp, const struct cp_draw_state *state,
 
    if (!pixel_list || !counter || !fs_in || !fs_out || !coverage || !frag_coord ||
        (fs->uses_discard && !discard_mask) ||
-       (fs->reads_front_face && !front_face))
+       (fs->reads_front_face && !front_face)) {
+      cp->device_fatal = true;
       return false;
+   }
 
    /*
     * These two are read where they were not written, so they have to start
@@ -4280,8 +4304,10 @@ cp_shade_prepare(struct cp_context *cp, const struct cp_draw_state *state,
          return false;
       }
       batch_rows = cp_scratch_alloc_device(cp, (size_t)max_pixels * 4);
-      if (!batch_rows)
+      if (!batch_rows) {
+         cp->device_fatal = true;
          return false;
+      }
       interp.out_batch_rows = batch_rows;
       interp.draw_slices = cp->fs_batch.slices;
       interp.num_draw_slices = cp->fs_batch.ndraws;
@@ -4400,8 +4426,10 @@ cp_shade_prepare(struct cp_context *cp, const struct cp_draw_state *state,
                               fs_in_stride, fs_out, frag_coord, discard_mask,
                               front_face, coverage, inshader_interp_dev,
                               interp_inline ? &interp : NULL, batch_rows,
-                              &prep->fs))
+                              &prep->fs)) {
+         cp->device_fatal = true;
          return false;
+      }
       prep->fs_args_ready = true;
    }
 
@@ -4467,7 +4495,8 @@ cp_shade_prep_drop(struct cp_context *cp, bool *prepped, bool *hoisted)
  * against the block cp_shade_prepare() reserved, and the writeback.
  */
 static void
-cp_shade_run(struct cp_context *cp, struct cp_shade_prep *prep)
+cp_shade_window(struct cp_context *cp, struct cp_shade_prep *prep,
+                unsigned first_quad, unsigned num_quads, uint64_t *total_shaded)
 {
    struct cp_device *screen = cp->dev;
    const struct cp_draw_state *state = prep->state;
@@ -4495,14 +4524,14 @@ cp_shade_run(struct cp_context *cp, struct cp_shade_prep *prep)
    CUdeviceptr dbg_slot = prep->dbg_slot;
    bool inshader_ready = prep->inshader_ready;
 
-   void *interp_params[] = { &prep->interp };
+   void *interp_params[] = { &prep->interp, &first_quad, &num_quads };
    {
       /* Scoped rather than pushed and popped, because the launch check below
        * returns out of the middle of it. */
       CP_NVTX_SCOPE("interp");
       /* One thread per 2x2 quad, and the shader then runs four threads per
        * quad so it can difference across one. */
-      unsigned num_quads = ((w + 1) / 2) * ((h + 1) / 2);
+
       CUfunction interp_kernel = inshader_ready
          ? screen->kernels.fs_compact : screen->kernels.fs_interpolate;
       /*
@@ -4530,7 +4559,7 @@ cp_shade_run(struct cp_context *cp, struct cp_shade_prep *prep)
                                 0, cp->stream, interp_params, NULL);
       if (interp_err != CUDA_SUCCESS) {
          fprintf(stderr, "cudavk: fs_interpolate launch failed (%d)\n", interp_err);
-         cp_texture_cache_unpin(cp);
+         cp->device_fatal = true;
          return;
       }
    }
@@ -4550,14 +4579,18 @@ cp_shade_run(struct cp_context *cp, struct cp_shade_prep *prep)
                               prep->front_face, coverage,
                               prep->inshader_interp_dev,
                               prep->interp_inline ? &prep->interp : NULL,
-                              prep->batch_rows, &prep->fs))
+                              prep->batch_rows, &prep->fs)) {
+         cp->device_fatal = true;
          return;
+      }
       prep->fs_args_ready = true;
    }
 
    CUfunction fs_kernel = NULL;
-   if (!cp_fs_launch_prepared(cp, fs, &prep->fs, num_pixels, 0, &fs_kernel))
+   if (!cp_fs_launch_prepared(cp, fs, &prep->fs, num_pixels, 0, &fs_kernel)) {
+      cp->device_fatal = true;
       return;
+   }
    cp_stage_end(cp, CP_STAGE_FRAGMENT);
 
    /* TEMPORARY (CUDAVK_ABUFFER): scatter this pass's colours into the
@@ -4574,7 +4607,6 @@ cp_shade_run(struct cp_context *cp, struct cp_shade_prep *prep)
    struct cp_fs_writeback_args wb = {
       .pixel_list = pixel_list,
       .fs_out = fs_out,
-      .color_out = (uint64_t)(uintptr_t)color_data,
       .visbuf = visbuf,
       /*
        * A peel pass keys the visibility buffer on the primitive index, not on
@@ -4583,6 +4615,8 @@ cp_shade_run(struct cp_context *cp, struct cp_shade_prep *prep)
        */
       .frag_coord = frag_coord,
       .depth_from_frag_coord = prim_keyed_visbuf ? 1u : 0u,
+      .depth_output = state->depth.depth_enabled && scope->fb.has_zs ? fs->depth_output : 0,
+      .depth_func = state->depth.depth_func,
       .depthbuf = cp->depthbuf,
       .pixel_counter = counter,
       .discard_mask = discard_mask,
@@ -4598,12 +4632,28 @@ cp_shade_run(struct cp_context *cp, struct cp_shade_prep *prep)
       .width = w,
       .fs_out_stride = fs_out_stride,
       .num_pixels = num_pixels,
-      .color_encoding = (uint32_t)MAX2(scope->fb.color_encoding, 0),
       .blend = cp_blend_desc_for(state),
       .num_samples = MAX2(scope->attachment_samples, 1u),
       .height = h,
-      .sample_stride = scope->fb.color_sample_stride,
    };
+
+   /* nir_assign_io_var_locations packs outputs. Map each slot back to
+    * its declared location, including sparse locations and output arrays. */
+   for (unsigned slot = 0; slot < MIN2(fs->nir_num_outputs, CP_MAX_IO_SLOTS); ++slot) {
+      unsigned loc = fs->out_location[slot];
+      unsigned index = loc == FRAG_RESULT_COLOR ? 0u : loc - FRAG_RESULT_DATA0;
+      if (index >= scope->fb.nr_cbufs)
+         continue;
+      const struct cp_color_attachment *at = &scope->fb.colors[index];
+      if (!at->data || wb.num_colors >= CP_MAX_COLOR_ATTACHMENTS)
+         continue;
+      wb.colors[wb.num_colors++] = (struct cp_color_writeback) {
+         .address = (uint64_t)(uintptr_t)at->data,
+         .encoding = at->encoding,
+         .sample_stride = at->sample_stride,
+         .slot = slot,
+      };
+   }
 
    /*
     * A pass with no colour attachment still needs this launch when it writes
@@ -4616,7 +4666,7 @@ cp_shade_run(struct cp_context *cp, struct cp_shade_prep *prep)
     * `reject` and `resolved` belong to the discard retry, which needs a
     * colour target to be enabled at all, so a colourless draw still asks for
     * nothing else here; the kernel returns after the depth commit when
-    * `color_out` is null rather than dereferencing it. A truly attachmentless
+    * there are no colour slots rather than dereferencing it. A truly attachmentless
     * pass — a fragment shader run purely for its storage-image and SSBO
     * writes, which the shader launch above has already made — writes neither,
     * and is still skipped.
@@ -4648,7 +4698,6 @@ cp_shade_run(struct cp_context *cp, struct cp_shade_prep *prep)
             cp->dev->texture_cache_fatal(cp->dev->texture_cache_private);
          return;
       }
-      cp_texture_attachment_written(cp, &scope->fb);
    }
    cp_stage_end(cp, CP_STAGE_WRITEBACK);
 
@@ -4656,11 +4705,13 @@ cp_shade_run(struct cp_context *cp, struct cp_shade_prep *prep)
     * read it on a deterministic sample. */
    if (cp_debug->debug_work) {
       uint32_t shaded = 0;
-      cuStreamSynchronize(cp->stream);
-      cuMemcpyDtoH(&shaded, counter, sizeof(shaded));
-      fprintf(stderr, "work shaded=%u fs_threads=%u interp_threads=%u fb=%u\n",
-              MIN2(shaded, max_pixels), num_pixels,
-              ((w + 1) / 2) * ((h + 1) / 2), w * h);
+      if (cuStreamSynchronize(cp->stream) != CUDA_SUCCESS ||
+          cuMemcpyDtoH(&shaded, counter, sizeof(shaded)) != CUDA_SUCCESS ||
+          shaded > max_pixels) {
+         cp->device_fatal = true;
+         return;
+      }
+      *total_shaded += shaded;
    }
 
    if (cp_debug->debug_discard) {
@@ -4786,6 +4837,43 @@ cp_shade_run(struct cp_context *cp, struct cp_shade_prep *prep)
       free(vs_out); free(plist_buf); free(fin_buf); free(fout_buf);
    }
 
+}
+
+/* Windows own disjoint pixels. The visibility buffer and per-pixel
+ * depth, discard retry and peel state span the whole draw. Only the slot
+ * counter and per-lane discard flags start afresh. Stream ordering makes
+ * it safe to reuse the scratch as soon as the preceding writeback ends. */
+static void
+cp_shade_run(struct cp_context *cp, struct cp_shade_prep *prep)
+{
+   uint64_t shaded = 0;
+   for (unsigned first = 0; first < prep->quad_count && !cp->device_fatal; ) {
+      unsigned count = MIN2(prep->quad_count - first, prep->quads_per_launch);
+      if (first &&
+          (cuMemsetD32Async(prep->counter, 0, 1, cp->stream) != CUDA_SUCCESS ||
+           (prep->discard_mask &&
+            cuMemsetD8Async(prep->discard_mask, 0, prep->max_pixels,
+                            cp->stream) != CUDA_SUCCESS))) {
+         cp->device_fatal = true;
+         break;
+      }
+      cp_shade_window(cp, prep, first, count, &shaded);
+      first += count;
+   }
+   /* A prepared texture table may refer to cache objects used by every
+    * window. Permit a purge only after issuing their last consumer. */
+   cp_texture_cache_unpin(cp);
+   if (cp->device_fatal)
+      return;
+   if (prep->color_data ||
+       (prep->state->depth.depth_writemask && prep->scope->fb.has_zs))
+      cp_texture_attachment_written(cp, &prep->scope->fb);
+   if (cp_debug->debug_work) {
+      uint64_t launches = DIV_ROUND_UP(prep->quad_count, prep->quads_per_launch);
+      fprintf(stderr, "work shaded=%" PRIu64 " fs_threads=%" PRIu64
+              " interp_threads=%u fb=%u\n", shaded, launches * prep->max_pixels,
+              prep->quad_count, prep->w * prep->h);
+   }
 }
 
 /*
@@ -4967,8 +5055,10 @@ cp_abuf_shade(struct cp_context *cp, const struct cp_draw_state *state,
          return false;
       }
       batch_rows = cp_scratch_alloc_device(cp, (size_t)num_slots * 4);
-      if (!batch_rows)
+      if (!batch_rows) {
+         cp->device_fatal = true;
          return false;
+      }
       interp.out_batch_rows = batch_rows;
       interp.draw_slices = cp->fs_batch.slices;
       interp.num_draw_slices = cp->fs_batch.ndraws;
@@ -5072,7 +5162,7 @@ cp_abuf_shade(struct cp_context *cp, const struct cp_draw_state *state,
          .num_slots = num_slots,
          .capacity = ab->capacity,
          .color_encoding = (uint32_t)MAX2(
-            scope->fb.color_encoding, 0),
+            scope->fb.colors[0].encoding, 0),
          .max_layers = ab->max_layers,
          .blend = cp_blend_desc_for(state),
       };
@@ -5643,7 +5733,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
    if (cp_debug->debug_rt)
       fprintf(stderr, "exec-scope: serial=%u color=%p depth=%p\n",
               batch->scope.serial,
-              (void *)(uintptr_t)batch->scope.fb.color,
+              (void *)(uintptr_t)batch->scope.fb.colors[0].data,
               (void *)(uintptr_t)batch->scope.depth.data);
    unsigned batch_draws = batch->ndraws;
    const struct cp_draw_call *info = &batch->info;
@@ -5789,7 +5879,9 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
    size_t shade_hoist_mark = 0, shade_hoist_dmark = 0;
 
    /* Resolved when the framebuffer was bound; NULL for a depth-only pass. */
-   void *color_data = fb->color;
+   void *color_data = NULL;
+   for (unsigned i = 0; !color_data && i < fb->nr_cbufs; ++i)
+      color_data = fb->colors[i].data;
    if (cp_debug->debug_draw && !color_data)
       fprintf(stderr, "  color=(nil) reason: nr_cbufs=%u\n", fb->nr_cbufs);
 
@@ -5884,6 +5976,11 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
       clip_x1 = MIN2(clip_x1, (int)sc0->maxx - 1);
       clip_y1 = MIN2(clip_y1, (int)sc0->maxy - 1);
    }
+   /* A shader writing FragDepth decides visibility after shading. Let
+    * fragments reach the shader in primitive order and apply the depth
+    * comparison in writeback, including for opaque draws and discards. */
+   bool late_depth = fb->has_zs && state->depth.depth_enabled &&
+                     state->fs && state->fs->depth_output;
    struct cp_rasterize_args rast_args = {
       .framebuffer = visbuf,
       .color_buffer = (uint64_t)(uintptr_t)color_data,
@@ -5921,7 +6018,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
                                 CP_MAX_IO_SLOTS, VARYING_SLOT_PSIZ)
          : -1,
       .depthbuf = cp->depthbuf,
-      .depth_test = state->depth.depth_enabled,
+      .depth_test = state->depth.depth_enabled && !late_depth,
       .depth_func = state->depth.depth_func,
       .depth_key_invert = state->depth.depth_enabled &&
          (state->depth.depth_func == CP_FUNC_GREATER ||
@@ -5946,7 +6043,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
     * pass records what discarded where and repeats, letting the next fragment
     * win, until every pixel has settled or the layers run out.
     */
-   bool retry = state->fs && state->fs->uses_discard &&
+   bool retry = !late_depth && state->fs && state->fs->uses_discard &&
                 cp->reject && cp->resolved && color_data;
 
    /*
@@ -6014,8 +6111,13 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
     * with exactly the answer it reached it with before.
     */
    bool peel = !retry && cp->peel_next && screen->kernels.peel_advance &&
-               ((color_data && state->blend.enable) ||
+               (late_depth || (color_data && state->blend.enable) ||
                 (!color_data && fs_side_effects));
+   if (late_depth && (!peel || !cp->peel_any)) {
+      fprintf(stderr, "cudavk: no storage for ordered FragDepth evaluation\n");
+      cp->device_fatal = true;
+      return;
+   }
 
    /* Names this draw on the timeline for the rest of the function, however it
     * leaves — see CP_NVTX_SCOPE. */
@@ -6077,8 +6179,8 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
     * the device is still reading the draw before.
     *
     * Without this the arena carries a whole frame of draws, and it is sized to
-    * the framebuffer rather than to coverage: max_pixels is twice the pixels
-    * in the framebuffer, so one draw's shading buffers run to hundreds of
+    * a range of screen quads regardless of coverage, so one draw's
+    * shading buffers can run to hundreds of
     * megabytes whatever the draw covers. instancing reached 5.1 GB in a frame
     * and spent 62% of it with the GPU idle, because passing
     * CP_SCRATCH_RECLAIM_BYTES makes cp_scratch_alloc() drain the device and
@@ -6113,8 +6215,10 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
    if (!skip_refs) {
       refs = cp_build_vertex_refs(info, draws, num_draws,
                                   instance_count, ib_base, num_triangles);
-      if (!refs)
+      if (!refs) {
+         cp->device_fatal = true;
          return;
+      }
    }
 
    CUdeviceptr packed_positions = 0;
@@ -6133,6 +6237,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
             packed_positions =
                (CUdeviceptr)(uintptr_t)cp_scratch_alloc(cp, (size_t)total_verts * 16);
             if (!packed_positions) {
+               cp->device_fatal = true;
                FREE(refs);
                return;
             }
@@ -6147,6 +6252,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
          }
       }
       if (rast_args.positions == 0) {
+         cp->device_fatal = true;
          FREE(refs);
          return;
       }
@@ -6234,6 +6340,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
             ? cp_scratch_alloc_device(cp, (size_t)total_verts * vs_in_stride)
             : 0;
          if (!vs_output_buf || (vs_in_stride && !fused_vfetch && !vs_input_buf)) {
+            cp->device_fatal = true;
             FREE(refs);
             return;
          }
@@ -6263,10 +6370,10 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
          if (refs) {
             vfetch_vid = (CUdeviceptr)(uintptr_t)cp_scratch_alloc(cp, total_verts * 4);
             vfetch_iid = (CUdeviceptr)(uintptr_t)cp_scratch_alloc(cp, total_verts * 4);
-            if (!vfetch_vid || !vfetch_iid) { FREE(refs); return; }
+            if (!vfetch_vid || !vfetch_iid) { cp->device_fatal = true; FREE(refs); return; }
             uint32_t *vid_host = malloc((size_t)total_verts * 4);
             uint32_t *iid_host = malloc((size_t)total_verts * 4);
-            if (!vid_host || !iid_host) { free(vid_host); free(iid_host); FREE(refs); return; }
+            if (!vid_host || !iid_host) { free(vid_host); free(iid_host); cp->device_fatal = true; FREE(refs); return; }
             for (unsigned v = 0; v < total_verts; v++) {
                vid_host[v] = refs[v].vertex;
                iid_host[v] = refs[v].instance;
@@ -6287,6 +6394,10 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
           * pointed at rather than copied — but only while every assembled
           * vertex reads a distinct entry of it, which instancing ends.
           */
+         /* Only triangle lists use direct GPU assembly. The refs path
+          * applies primitive_offset while expanding strips/fans/points. */
+         uint64_t fetch_start = (uint64_t)draws[0].start +
+                                3ull * info->primitive_offset;
          CUdeviceptr vid_buf = vfetch_vid, iid_buf = vfetch_iid;
          CUdeviceptr out_vid = 0, out_iid = 0;
 
@@ -6295,18 +6406,17 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
              * buffer, so the buffer is no longer the id array for them — the
              * fetch kernel has to publish one. */
             if (indexed && ib_base && info->index_size == 4 &&
-                instance_count == 1 && batch_draws == 1) {
-               vid_buf = (CUdeviceptr)(uintptr_t)ib_base +
-                         (size_t)draws[0].start * 4;
+                instance_count == 1 && batch_draws == 1 && !draws[0].index_bias) {
+               vid_buf = (CUdeviceptr)(uintptr_t)ib_base + fetch_start * 4;
             } else if (state->vs->reads_vertex_id) {
                out_vid = cp_scratch_alloc_device(cp, (size_t)total_verts * 4);
-               if (!out_vid) { FREE(refs); return; }
+               if (!out_vid) { cp->device_fatal = true; FREE(refs); return; }
                vid_buf = out_vid;
             }
 
             if (state->vs->reads_instance_id) {
                out_iid = cp_scratch_alloc_device(cp, (size_t)total_verts * 4);
-               if (!out_iid) { FREE(refs); return; }
+               if (!out_iid) { cp->device_fatal = true; FREE(refs); return; }
                iid_buf = out_iid;
             } else {
                iid_buf = 0;
@@ -6356,7 +6466,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
             }
             slices_dev = cp_upload(cp, slices,
                                    (size_t)batch_draws * sizeof(slices[0]));
-            if (!slices_dev) { FREE(refs); return; }
+            if (!slices_dev) { cp->device_fatal = true; FREE(refs); return; }
 
             /* One row per assembled vertex, for the shader to pick its
              * uniform bindings and its draw parameters with. Only a shader
@@ -6366,7 +6476,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
                 (state->vs->reads_const_bufs ||
                  state->vs->reads_draw_params)) {
                batch_rows = cp_scratch_alloc_device(cp, (size_t)total_verts * 4);
-               if (!batch_rows) { FREE(refs); return; }
+               if (!batch_rows) { cp->device_fatal = true; FREE(refs); return; }
             }
 
             /* The fragment stage searches the same table, from the primitive
@@ -6397,7 +6507,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
                }
                CUdeviceptr rects_dev = cp_upload(cp, rects,
                   (size_t)batch_draws * sizeof(rects[0]));
-               if (!rects_dev) { FREE(refs); return; }
+               if (!rects_dev) { cp->device_fatal = true; FREE(refs); return; }
                rast_args.rect_draw_slices = slices_dev;
                rast_args.clip_rects = rects_dev;
                rast_args.num_rect_slices = batch_draws;
@@ -6413,6 +6523,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
             elem_bases_dev = cp_upload(cp, vb_table,
                (size_t)batch_draws * CP_VB_TABLE_STRIDE * sizeof(uint64_t));
             if (!elem_bases_dev) {
+               cp->device_fatal = true;
                FREE(refs);
                return;
             }
@@ -6424,8 +6535,9 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
             .num_verts = total_verts,
             .vs_in_stride = vs_in_stride,
             .index_size = refs ? 0 : info->index_size,
-            .first_vertex = indexed ? (unsigned)draws[0].index_bias : draws[0].start,
+            .first_vertex = indexed ? (unsigned)draws[0].index_bias : (unsigned)fetch_start,
             .start_instance = info->start_instance,
+            .instance_offset = info->instance_offset,
             .vertex_ids = vfetch_vid,
             .instance_ids = vfetch_iid,
             .verts_per_instance = (refs || batch_draws > 1) ? 0 : verts_per_instance,
@@ -6446,7 +6558,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
           * table and is handed the buffer's own base. */
          if (!refs && indexed && ib_base)
             vf_args.index_buffer = (uint64_t)(uintptr_t)ib_base +
-               (slices_dev ? 0 : (uint64_t)draws[0].start * info->index_size);
+               (slices_dev ? 0 : fetch_start * info->index_size);
 
          for (unsigned e = 0; e < state->num_vertex_elements && e < 16; e++) {
             const struct cp_vertex_elem *elem = &state->velem[e];
@@ -6510,7 +6622,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
          const unsigned max_clipped_early = num_triangles * CP_CLIP_MAX_OUT;
          const bool clip_block_runs = screen->kernels.clip_triangles &&
                                       num_vs_outputs <= CP_MAX_CLIP_SLOTS;
-         bool stable_clip_early = state->blend.enable ||
+         bool stable_clip_early = late_depth || state->blend.enable ||
             (batch_draws > 1 && state->fs && state->fs->reads_const_bufs);
          CUdeviceptr clip_count_early = 0, active_ids_early = 0;
          if (fetch_fold && clip_block_runs) {
@@ -6629,6 +6741,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
          if (!meta_in_block) {
             meta_dev = cp_upload(cp, &meta, sizeof(meta));
             if (!meta_dev) {
+               cp->device_fatal = true;
                FREE(refs);
                return;
             }
@@ -6674,6 +6787,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
          void *vs_blk = NULL;
          CUdeviceptr vs_args_dev = cp_upload_begin(cp, vs_blk_bytes, &vs_blk);
          if (!vs_args_dev) {
+            cp->device_fatal = true;
             FREE(refs);
             return;
          }
@@ -6800,11 +6914,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
             clip_alloc.stable = stable_clip_early;
             clip_alloc.max_clipped = max_clipped_early;
             if (clip_block_runs) {
-               /* The clip block's allocations, in its order and at its sizes,
-                * so that the arm this flag reverts to hands out the same
-                * offsets. Its refusal is reproduced too: an arena that cannot
-                * serve the clipped stream rasterizes unclipped, and the shade
-                * chain has to be told which of the two it will read. */
+               /* Match the allocations of the non-hoisted clip block. */
                clip_alloc.clipped = cp_scratch_alloc_device(
                   cp, (size_t)max_clipped_early * 3 * out_stride);
                clip_alloc.clip_count = clip_count_early
@@ -6962,23 +7072,17 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
                      ? cp_scratch_alloc_device(
                           cp, (size_t)max_clipped * sizeof(uint64_t)) : 0);
 
-               /*
-                * Falling through here does not draw nothing, it draws wrong:
-                * unclipped geometry crossing a depth plane divides to
-                * coordinates far off screen, and if the pass writes depth
-                * those triangles then occlude what is behind them. The
-                * allocator says why it failed; this says what the failure
-                * costs, because a silent skip looks exactly like a rasterizer
-                * bug from the outside.
-                */
+               /* When clipping storage cannot be allocated, never launch
+                * against missing or undersized buffers. Report a device
+                * failure through queue submission instead of drawing an
+                * unclipped projection into depth and later sampling it. */
                if (!clipped || !clip_count) {
-                  static bool said;
-                  if (!said) {
-                     said = true;
-                     fprintf(stderr, "cudavk: no scratch for clipping %u "
-                             "triangles — this draw is rasterized unclipped "
-                             "and may be visibly wrong.\n", num_triangles);
-                  }
+                  fprintf(stderr, "cudavk: clip scratch unavailable for %u triangles\n",
+                          num_triangles);
+                  cp_shade_prep_drop(cp, &shade_prepped, &shade_hoisted);
+                  cp->device_fatal = true;
+                  FREE(refs);
+                  return;
                }
 
                if (clipped && clip_count) {
@@ -7001,7 +7105,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
                    * rasterizes the whole 4x slot array, holes and all, and
                    * multithreading paid 72% for ordering nothing consumes.
                    */
-                  bool stable_clip = state->blend.enable ||
+                  bool stable_clip = late_depth || state->blend.enable ||
                      (batch_draws > 1 && state->fs &&
                       state->fs->reads_const_bufs);
                   /* Stable IDs no longer require rasterizing all seven unused
@@ -7030,7 +7134,20 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
                                       stable_clip && !active_ids ? max_clipped : 0,
                                       1, cp->stream);
 
+                  uint32_t flat_outputs = 0;
+                  if (state->fs) {
+                     for (unsigned i = 0; i < CP_MAX_FS_INPUTS; ++i) {
+                        if (!(state->fs->flat_inputs & (1u << i)))
+                           continue;
+                        int slot = cp_slot_for_location(state->vs->out_location,
+                                                       num_vs_outputs,
+                                                       state->fs->in_location[i]);
+                        if (slot > 0)
+                           flat_outputs |= 1u << slot;
+                     }
+                  }
                   struct cp_clip_args clip = {
+                     .flat_outputs = flat_outputs,
                      .vs_out = vs_output_buf,
                      .out = clipped,
                      .out_count = clip_count,
@@ -7135,8 +7252,8 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
     * point. Nothing between the two places changes an input of any of them. */
    /* A draw can never stack more layers than it has primitives, so a blended
     * draw of two triangles costs two passes rather than the cap. */
-   unsigned peel_passes = MIN2((unsigned)CP_BLEND_LAYERS,
-                               MAX2(num_triangles, 1u));
+   unsigned peel_passes = late_depth ? num_triangles :
+      MIN2((unsigned)CP_BLEND_LAYERS, MAX2(num_triangles, 1u));
    unsigned passes = retry ? CP_DISCARD_LAYERS
                    : peel ? peel_passes : 1;
 
@@ -7280,7 +7397,7 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
     * merge; see there. */
    bool abuf_prod = false;
    uint32_t abuf_quads = 0, abuf_covered = 0;
-   if (cp_abuf_enabled(ab) && peel && w && h && !ab->disabled) {
+   if (!late_depth && cp_abuf_enabled(ab) && peel && w && h && !ab->disabled) {
       /* Why a draw is not eligible is a question about one run, and this is a
        * path every blended draw now reaches — so it is said once, and only
        * when CUDAVK_ABUFFER_DEBUG asked. */
@@ -7325,11 +7442,11 @@ cp_draw_execute_batch_inner(struct cp_context *cp,
                     "— skipped\n", state->depth.depth_enabled ? 1 : 0,
                     state->depth.depth_writemask ? 1 : 0);
       } else if (fb->nr_cbufs != 1) {
-         /* The composite writes one attachment, as the writeback does. */
+         /* Only the ordinary writeback can emit multiple colours. */
          if (!said++)
             fprintf(stderr, "abuffer: %u colour attachments; one only — "
                     "skipped\n", fb->nr_cbufs);
-      } else if (fb->color_encoding < 0) {
+      } else if (!fb->colors[0].data || fb->colors[0].encoding < 0) {
          if (!said++)
             fprintf(stderr, "abuffer: the colour format has no encoding — "
                     "skipped\n");
@@ -8365,7 +8482,7 @@ cp_run_classify(const struct cp_draw_packet *packet)
    const bool one_sample = MAX2(packet->scope->attachment_samples, 1u) == 1;
    const bool side_effects = st->fs && st->fs->writes_memory;
 
-   if (!st->fs || side_effects || !one_sample)
+   if (!st->fs || st->fs->depth_output || side_effects || !one_sample || fb->nr_cbufs > 1)
       return CP_RUN_FALLTHROUGH;
 
    if (cp_batch_order_free(st)) {
@@ -8373,16 +8490,16 @@ cp_run_classify(const struct cp_draw_packet *packet)
        * is a depth-only run. Today cpvk_batch_structural refuses it because
        * colorAttachmentCount is 0, so the shadow scope runs one chain and one
        * full visibility clear per draw (SHADOW_VISBUF_CLEARS.md). */
-      if (fb->nr_cbufs == 0 || !fb->color)
+      if (fb->nr_cbufs == 0 || !fb->colors[0].data)
          return CP_RUN_DEPTH_ONLY;
-      if (fb->nr_cbufs == 1 && fb->color_encoding >= 0)
+      if (fb->nr_cbufs == 1 && fb->colors[0].encoding >= 0)
          return CP_RUN_OPAQUE;
       return CP_RUN_FALLTHROUGH;
    }
 
    /* Blended: the A-buffer's own admission. */
-   if (!st->depth.depth_writemask && fb->nr_cbufs == 1 && fb->color &&
-       fb->color_encoding >= 0)
+   if (!st->depth.depth_writemask && fb->nr_cbufs == 1 && fb->colors[0].data &&
+       fb->colors[0].encoding >= 0)
       return CP_RUN_BLENDED;
 
    return CP_RUN_FALLTHROUGH;
@@ -8633,7 +8750,8 @@ static bool
 cp_pass_appendable(struct cp_context *cp,
                    const struct cp_draw_batch *batch)
 {
-   if (batch->state.fs && batch->state.fs->writes_memory)
+   if (batch->state.fs && (batch->state.fs->writes_memory ||
+                           batch->state.fs->depth_output))
       return false;
    struct cp_device *screen = cp->dev;
    struct cp_abuf *ab = cp->abuf;
@@ -8699,7 +8817,7 @@ cp_pass_appendable(struct cp_context *cp,
    if (!cp_debug->no_append_prefilter) {
       const struct cp_draw_state *st = &batch->state;
       const struct cp_fb_desc *fb = &batch->scope.fb;
-      const bool color_data = fb->color != NULL;
+      const bool color_data = fb->colors[0].data != NULL;
       const bool retry = st->fs && st->fs->uses_discard &&
                          cp->reject && cp->resolved && color_data;
       /*
@@ -8714,7 +8832,7 @@ cp_pass_appendable(struct cp_context *cp,
           MAX2(batch->scope.attachment_samples, 1u) != 1 ||
           st->depth.depth_writemask ||
           fb->nr_cbufs != 1 ||
-          fb->color_encoding < 0)
+          fb->colors[0].encoding < 0)
          return false;
    }
 
@@ -8815,17 +8933,17 @@ cp_opaque_appendable(struct cp_context *cp,
    const struct cp_draw_state *state = &batch->state;
    const struct cp_fb_desc *fb = &batch->scope.fb;
    if (cp_debug->no_opaque_episode || !cp_batch_order_free(state) ||
-       !state->fs || state->fs->writes_memory ||
+       !state->fs || state->fs->writes_memory || state->fs->depth_output ||
        MAX2(batch->scope.attachment_samples, 1u) != 1 || fb->nr_cbufs != 1 ||
-       !fb->color || fb->color_encoding < 0) {
+       !fb->colors[0].data || fb->colors[0].encoding < 0) {
       if (cp_debug->debug_episode)
          fprintf(stderr, "no-episode: noflag=%d orderfree=%d fs=%d "
                  "writes=%d samples=%u cbufs=%u color=%d enc=%d\n",
                  (int)cp_debug->no_opaque_episode, (int)cp_batch_order_free(state),
                  (int)!!state->fs,
                  state->fs ? (int)state->fs->writes_memory : -1,
-                 MAX2(batch->scope.attachment_samples, 1u), fb->nr_cbufs, (int)!!fb->color,
-                 fb->color_encoding);
+                 MAX2(batch->scope.attachment_samples, 1u), fb->nr_cbufs, (int)!!fb->colors[0].data,
+                 fb->colors[0].encoding);
       return false;
    }
    if (cp->pass.opaque &&
@@ -9247,7 +9365,7 @@ cp_opaque_finish(struct cp_context *cp)
    }
 
    const struct cp_fb_desc *fb = &segs[0].batch.scope.fb;
-   void *color_data = fb->color;
+   void *color_data = fb->colors[0].data;
    if (!color_data) {
       cp_pass_fallback(cp, segs, nsegs);
       return;
@@ -9924,7 +10042,7 @@ cp_pass_finish_bounded_groups(struct cp_context *cp,
       return false;
 
    const struct cp_fb_desc *fb = &segs[0].batch.scope.fb;
-   void *color_data = fb->color;
+   void *color_data = fb->colors[0].data;
    CUdeviceptr descs_dev = ngroups > 1
       ? cp_upload(cp, descs, (size_t)nsegs * sizeof(descs[0])) : 0;
    if (!color_data || (ngroups > 1 && !descs_dev))
@@ -9945,7 +10063,7 @@ cp_pass_finish_bounded_groups(struct cp_context *cp,
       .num_slots = ngroups == 1 ? direct->num_slots : 0,
       .capacity = ab->capacity,
       .color_encoding = (uint32_t)MAX2(
-         fb->color_encoding, 0),
+         fb->colors[0].encoding, 0),
       .max_layers = ab->max_layers,
       .blend = cp_blend_desc_for(&segs[0].batch.state),
       .quad_seg = ngroups > 1 ? quad_seg : 0,
@@ -10400,7 +10518,7 @@ cp_tile_census_quads(cp, segs, nsegs, w, h);
 
    /* --- one composite for the whole episode --- */
    const struct cp_fb_desc *fb = &segs[0].batch.scope.fb;
-   void *color_data = fb->color;
+   void *color_data = fb->colors[0].data;
    CUdeviceptr descs_dev = cp_upload(cp, descs,
                                      (size_t)nsegs * sizeof(descs[0]));
    if (!color_data || !descs_dev) {
@@ -10416,7 +10534,7 @@ cp_tile_census_quads(cp, segs, nsegs, w, h);
       .list_count = ab->clist_count,
       .capacity = ab->capacity,
       .color_encoding = (uint32_t)MAX2(
-         fb->color_encoding, 0),
+         fb->colors[0].encoding, 0),
       .max_layers = ab->max_layers,
       .blend = cp_blend_desc_for(&segs[0].batch.state),
       .quad_seg = quad_seg,

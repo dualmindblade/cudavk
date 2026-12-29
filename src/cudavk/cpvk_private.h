@@ -474,6 +474,7 @@ struct cpvk_draw_cmd {
    uint32_t scope_index;
    struct cp_viewport_state viewport;
    struct cp_rect scissor;
+   float blend_constants[4];
    struct cp_draw_call call;
    struct cp_draw_range range;
    /*
@@ -687,8 +688,8 @@ struct cpvk_cmd_buffer {
     * VkRenderingAttachmentInfo::resolveImageView. Ignoring it is why
     * multisampling drew 20,000 triangles into an image nothing ever read.
     */
-   struct cpvk_copy resolve;
-   bool resolve_valid;
+   struct cpvk_copy resolves[CP_MAX_COLOR_ATTACHMENTS];
+   unsigned num_resolves;
    /* Depth resolve runs after the scope's depth store, so it is recorded
     * after the end marker rather than before it. */
    struct cpvk_copy depth_resolve;
@@ -708,9 +709,9 @@ struct cpvk_cmd_buffer {
     * clear time, not by view, and resolving a view is where BeginRendering
     * already decided which mip level and array layer this pass writes.
     */
-   struct cpvk_image *clear_color_image;
-   unsigned clear_color_stride;
-   unsigned clear_color_format;      /* enum pipe_format */
+   struct cpvk_image *clear_color_image[CP_MAX_COLOR_ATTACHMENTS];
+   unsigned clear_color_stride[CP_MAX_COLOR_ATTACHMENTS];
+   unsigned clear_color_format[CP_MAX_COLOR_ATTACHMENTS]; /* enum pipe_format */
    VkRect2D clear_area;
    const void *index_ptr;
    unsigned index_size;
@@ -866,7 +867,7 @@ struct cpvk_pipeline {
     * taking them only from the command buffer left the scissor empty and the
     * draw rasterized nothing.
     */
-   bool static_viewport, static_scissor;
+   bool static_viewport, static_scissor, dynamic_blend_constants;
    struct cp_viewport_state viewport;
    struct cp_rect scissor;
    /* The block size. Under Gallium this arrived per dispatch from lavapipe,

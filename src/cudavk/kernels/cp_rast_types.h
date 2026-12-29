@@ -337,6 +337,7 @@ struct cp_blend_desc {
    uint32_t rgb_src_factor, rgb_dst_factor, rgb_func;
    uint32_t alpha_src_factor, alpha_dst_factor, alpha_func;
    uint32_t colormask;
+   float constants[4];
 };
 
 /* Passes an alpha-tested draw gets to find a fragment that survives. Each one
@@ -378,6 +379,7 @@ struct cp_clip_args {
     * on a zero area instead.
     */
    uint32_t stable;
+   uint32_t flat_outputs;  /* VS slots copied from the original leading vertex */
 };
 
 #define CP_CLIP_MAX_OUT 8
@@ -751,13 +753,24 @@ struct cp_fs_interp_args {
     * read the same two coefficients through CP_WINDOW_DEPTH. */
    float depth_scale;
    float depth_translate;
-   uint32_t pad_fused;
+   uint32_t flat_inputs;  /* FS slots to copy bit-for-bit */
+};
+
+#define CP_MAX_COLOR_ATTACHMENTS 4
+
+/* A shader writes packed vec4 slots. Vulkan attachment indices can have holes,
+ * so only the destinations actually written by this shader reach the GPU. */
+struct cp_color_writeback {
+   uint64_t address;
+   uint32_t encoding;
+   uint32_t sample_stride;
+   uint32_t slot;
 };
 
 struct cp_fs_writeback_args {
    uint64_t pixel_list;
    uint64_t fs_out;         /* Fragment shader colour output, per covered pixel */
-   uint64_t color_out;
+   struct cp_color_writeback colors[CP_MAX_COLOR_ATTACHMENTS];
    uint64_t visbuf;         /* Source of the depth to commit */
    /*
     * The interpolator's gl_FragCoord, one float4 per shaded slot. Its .z is
@@ -769,6 +782,8 @@ struct cp_fs_writeback_args {
     */
    uint64_t frag_coord;
    uint32_t depth_from_frag_coord;
+   uint32_t depth_output;    /* FS depth slot + 1, or zero for fixed-function depth */
+   uint32_t depth_func;
    uint32_t pad_frag_coord;
    uint64_t depthbuf;
    uint64_t pixel_counter;  /* Device pointer to actual pixel count (0 = use num_pixels) */
@@ -783,12 +798,9 @@ struct cp_fs_writeback_args {
    uint32_t width;
    uint32_t fs_out_stride;
    uint32_t num_pixels;
-   uint32_t color_encoding; /* enum cp_color_encoding */
-   struct cp_blend_desc blend;
-   /* Samples per pixel, and the distance between one sample's plane of the
-    * colour attachment and the next, in bytes. */
+   uint32_t num_colors;
+   struct cp_blend_desc blend;  /* independentBlend is not advertised */
    uint32_t num_samples;
-   uint32_t sample_stride;   /* bytes between colour sample planes */
    uint32_t height;          /* with width, the stride between visbuf planes */
 };
 
@@ -1104,6 +1116,7 @@ enum cp_texel_encoding {
    CP_TEXEL_A2B10G10R10_UNORM,
    CP_TEXEL_R32_SINT,
    CP_TEXEL_R16_SINT,
+   CP_TEXEL_R8G8B8A8_UINT,
    CP_TEXEL_DXT1_RGB,
    CP_TEXEL_DXT1_RGBA,
    CP_TEXEL_DXT3_RGBA,
@@ -1159,6 +1172,7 @@ struct cp_sampler_info {
    float max_anisotropy;
    float border_color[4];
    uint32_t compare_enable;
+   uint32_t compare_func; /* enum cp_compare_func */
    uint32_t reduction_mode;
    uint32_t non_seamless_cube;
 };
@@ -1292,9 +1306,8 @@ struct cp_sampler_info {
  * sample, so eight is the most this layout takes without widening it. */
 #define CP_MAX_SAMPLES       8
 
-/* Distinct primitives one 2x2 block will shade. With multisampling a block
- * covers 16 samples, so more triangles can meet inside it than without. */
-#define CP_MAX_BLOCK_TRIS    8
+/* Every sample of a 2x2 block can belong to a different primitive. */
+#define CP_MAX_BLOCK_TRIS    (4 * CP_MAX_SAMPLES)
 
 struct cp_resolve_msaa_args {
    uint64_t src;
@@ -1480,6 +1493,7 @@ struct cp_vertex_fetch_args {
     * and upload per vertex. Zero means the caller supplied the arrays.
     */
    uint32_t verts_per_instance;
+   uint32_t instance_offset;
    /*
     * Where to publish the ids for the vertex shader, which reads gl_VertexIndex
     * and gl_InstanceIndex out of arrays indexed by thread. Either may be zero

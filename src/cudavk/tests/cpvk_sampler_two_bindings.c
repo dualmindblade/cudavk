@@ -137,7 +137,13 @@
 #include <vulkan/vulkan.h>
 
 #define W 64
+#ifdef CPVK_WINDOWED
+/* Keep the shader's 32-pixel left/right split. 32 * 4097 screen quads
+ * require two fragment launches, including a short final window. */
+#define H 8194
+#else
 #define H 64
+#endif
 
 /* The fragment shader splits the frame with a literal 32.0. */
 #define SPLIT_X (W / 2)

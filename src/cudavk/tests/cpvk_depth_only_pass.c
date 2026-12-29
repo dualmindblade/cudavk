@@ -148,8 +148,21 @@ static VkShaderModule mod(const uint32_t *code, size_t bytes)
 
 static int failures;
 
+enum fragment_mode { REGULAR, VERTEX_ONLY, LATE_PASS, LATE_REJECT };
+
+static VkShaderModule depth_shader(void)
+{
+   uint32_t words[2048];
+   FILE *f = fopen("depth.frag.spv", "rb");
+   if (!f) exit(1);
+   size_t n = fread(words, sizeof(*words), 2048, f);
+   if (!n || !feof(f)) exit(1);
+   fclose(f);
+   return mod(words, n * sizeof(*words));
+}
+
 /* one arm: depth format, whether a colour attachment exists */
-static void arm(const char *name, VkFormat dfmt, int with_color, int cull_back)
+static void arm(const char *name, VkFormat dfmt, int with_color, int cull_back, enum fragment_mode mode)
 {
    VkImage dimg, cimg = VK_NULL_HANDLE;
    VkDeviceMemory dmem, cmem = VK_NULL_HANDLE;
@@ -188,7 +201,8 @@ static void arm(const char *name, VkFormat dfmt, int with_color, int cull_back)
    VkPipelineLayout layout; CHECK(vkCreatePipelineLayout(dev,&pli,NULL,&layout));
 
    VkShaderModule vs = mod(vert_spv,sizeof(vert_spv));
-   VkShaderModule fs = with_color ? mod(frag_red_spv,sizeof(frag_red_spv))
+   int late = mode == LATE_PASS || mode == LATE_REJECT;
+   VkShaderModule fs = late ? depth_shader() : with_color ? mod(frag_red_spv,sizeof(frag_red_spv))
                                   : mod(frag_empty_spv,sizeof(frag_empty_spv));
    VkPipelineShaderStageCreateInfo st[2] = {
       {.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,.stage=VK_SHADER_STAGE_VERTEX_BIT,.module=vs,.pName="main"},
@@ -206,7 +220,7 @@ static void arm(const char *name, VkFormat dfmt, int with_color, int cull_back)
    VkPipelineMultisampleStateCreateInfo ms={.sType=VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
       .rasterizationSamples=VK_SAMPLE_COUNT_1_BIT};
    VkPipelineDepthStencilStateCreateInfo ds={.sType=VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-      .depthTestEnable=VK_TRUE,.depthWriteEnable=VK_TRUE,.depthCompareOp=VK_COMPARE_OP_LESS_OR_EQUAL};
+      .depthTestEnable=VK_TRUE,.depthWriteEnable=VK_TRUE,.depthCompareOp=late ? VK_COMPARE_OP_GREATER : VK_COMPARE_OP_LESS_OR_EQUAL};
    VkPipelineColorBlendAttachmentState cba={.colorWriteMask=0xf};
    VkPipelineColorBlendStateCreateInfo cb={.sType=VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
       .attachmentCount=with_color?1u:0u,.pAttachments=with_color?&cba:NULL};
@@ -214,7 +228,7 @@ static void arm(const char *name, VkFormat dfmt, int with_color, int cull_back)
       .colorAttachmentCount=with_color?1u:0u,.pColorAttachmentFormats=with_color?&cfmt:NULL,
       .depthAttachmentFormat=dfmt};
    VkGraphicsPipelineCreateInfo gp={.sType=VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,.pNext=&prc,
-      .stageCount=2,.pStages=st,.pVertexInputState=&vin,.pInputAssemblyState=&iaa,
+      .stageCount=mode == VERTEX_ONLY ? 1 : 2,.pStages=st,.pVertexInputState=&vin,.pInputAssemblyState=&iaa,
       .pViewportState=&vps,.pRasterizationState=&rs,.pMultisampleState=&ms,
       .pDepthStencilState=&ds,.pColorBlendState=&cb,.layout=layout};
    VkPipeline pipe; CHECK(vkCreateGraphicsPipelines(dev,VK_NULL_HANDLE,1,&gp,NULL,&pipe));
@@ -255,7 +269,7 @@ static void arm(const char *name, VkFormat dfmt, int with_color, int cull_back)
    VkRenderingAttachmentInfo dat={.sType=VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
       .imageView=dview,.imageLayout=VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
       .loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR,.storeOp=VK_ATTACHMENT_STORE_OP_STORE,
-      .clearValue={.depthStencil={1.0f,0}}};
+      .clearValue={.depthStencil={late ? (mode == LATE_PASS ? 0.5f : 0.875f) : 1.0f,0}}};
    VkRenderingAttachmentInfo cat={.sType=VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
       .imageView=cview,.imageLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
       .loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR,.storeOp=VK_ATTACHMENT_STORE_OP_STORE,
@@ -292,13 +306,23 @@ static void arm(const char *name, VkFormat dfmt, int with_color, int cull_back)
    } else {
       float *p=(float*)map;
       float mn=1e30f,mx=-1e30f; for(int i=0;i<W*H;i++){ if(p[i]<mn)mn=p[i]; if(p[i]>mx)mx=p[i]; }
-      printf("  %-26s D32F  min=%.5f max=%.5f centre=%.5f (expect 0.25, clear 1.0)\n",name,mn,mx,p[(H/2)*W+W/2]);
+      printf("  %-26s D32F  min=%.5f max=%.5f centre=%.5f\n",name,mn,mx,p[(H/2)*W+W/2]);
       got = p[(H/2)*W+W/2];
    }
    /* The triangle covers the whole attachment at a constant window depth of
     * 0.25, so anything else means the pass committed no depth at all and the
     * loadOp clear of 1.0 is what is left. */
    int ok = got > 0.2 && got < 0.3;
+   if (late) {
+      /* Raster depth is 0.25. Only testing the shader's 0.75 after
+       * discard can produce this pattern against both clears. */
+      ok = 1;
+      for (unsigned i = 0; i < W * H; ++i) {
+         float expected = mode == LATE_REJECT ? 0.875f : i % W ? 0.75f : 0.5f;
+         if (((float *)map)[i] != expected)
+            ok = 0;
+      }
+   }
    printf("      -> %s\n", ok ? "PASS: depth written" : "FAIL: depth not written");
    if (!ok)
       failures++;
@@ -342,11 +366,17 @@ int main(void)
    end_rendering=(PFN_vkCmdEndRenderingKHR)vkGetDeviceProcAddr(dev,core?"vkCmdEndRendering":"vkCmdEndRenderingKHR");
    if(!begin_rendering||!end_rendering){fprintf(stderr,"no dynamic rendering\n");return 1;}
 
-   arm("D16 + colour",        VK_FORMAT_D16_UNORM,  1, 0);
-   arm("D16 depth-only",      VK_FORMAT_D16_UNORM,  0, 0);
-   arm("D32F + colour",       VK_FORMAT_D32_SFLOAT, 1, 0);
-   arm("D32F depth-only",     VK_FORMAT_D32_SFLOAT, 0, 0);
+   arm("D16 + colour",        VK_FORMAT_D16_UNORM,  1, 0, 0);
+   arm("D16 depth-only",      VK_FORMAT_D16_UNORM,  0, 0, 0);
+   arm("D32F + colour",       VK_FORMAT_D32_SFLOAT, 1, 0, 0);
+   arm("D32F depth-only",     VK_FORMAT_D32_SFLOAT, 0, 0, 0);
 
-   printf("%s: %d of 4 arms failed\n", failures ? "FAIL" : "PASS", failures);
+   arm("D32F vertex-only",    VK_FORMAT_D32_SFLOAT, 0, 0, VERTEX_ONLY);
+   arm("D16 vertex-only",    VK_FORMAT_D16_UNORM, 0, 0, VERTEX_ONLY);
+   arm("late depth pass",    VK_FORMAT_D32_SFLOAT, 1, 0, LATE_PASS);
+   arm("late depth reject",  VK_FORMAT_D32_SFLOAT, 1, 0, LATE_REJECT);
+   arm("late depth-only",    VK_FORMAT_D32_SFLOAT, 0, 0, LATE_PASS);
+
+   printf("%s: %d of 9 arms failed\n", failures ? "FAIL" : "PASS", failures);
    return failures ? 1 : 0;
 }

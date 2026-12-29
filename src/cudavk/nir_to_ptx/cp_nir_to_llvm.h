@@ -216,6 +216,9 @@ struct cp_shader_binary {
    /* Whether the shader can discard. An alpha-tested draw needs several passes
     * because visibility is resolved before shading. */
    bool uses_discard;
+   /* One plus the packed FS output slot containing FragDepth, zero if absent. */
+   unsigned depth_output;
+   uint32_t flat_inputs; /* FS input slots read from the provoking vertex */
 
    /* Whether the shader writes globally visible memory. */
    bool writes_memory;

@@ -911,11 +911,12 @@ cpvk_plan_batches(struct cpvk_cmd_buffer *cmd)
          continue;
       struct cp_render_scope *old_scope = &cmd->scopes[old_i];
       const struct cp_render_scope *new_scope = &cmd->scopes[new_i];
-      if (!old_scope->fb.color || old_scope->fb.has_zs ||
+      if (old_scope->fb.nr_cbufs != 1 || new_scope->fb.nr_cbufs != 1 ||
+          !old_scope->fb.colors[0].data || old_scope->fb.has_zs ||
           new_scope->fb.has_zs || !new_scope->full_render_area ||
           new_scope->color_load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
-          old_scope->fb.color != new_scope->fb.color ||
-          old_scope->fb.texture_cookie != new_scope->fb.texture_cookie ||
+          old_scope->fb.colors[0].data != new_scope->fb.colors[0].data ||
+          old_scope->fb.colors[0].texture_cookie != new_scope->fb.colors[0].texture_cookie ||
           old_scope->fb.width != new_scope->fb.width ||
           old_scope->fb.height != new_scope->fb.height)
          continue;
@@ -932,7 +933,7 @@ cpvk_plan_batches(struct cpvk_cmd_buffer *cmd)
          if (prior->kind == CPVK_OP_CLEAR) {
             if (prior->clear.depth ||
                 prior->clear.image !=
-                   (struct cpvk_image *)(uintptr_t)old_scope->fb.texture_cookie) {
+                   (struct cpvk_image *)(uintptr_t)old_scope->fb.colors[0].texture_cookie) {
                safe = false;
                break;
             }
@@ -1611,7 +1612,7 @@ cpvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                                 ? pRenderingInfo->pDepthAttachment->resolveMode
                                 : VK_RESOLVE_MODE_NONE) ||
        false);
-   if (pRenderingInfo->colorAttachmentCount > 1 ||
+   if (pRenderingInfo->colorAttachmentCount > CP_MAX_COLOR_ATTACHMENTS ||
        pRenderingInfo->layerCount > 1 || pRenderingInfo->viewMask != 0 ||
        unsupported_stencil) {
       fprintf(stderr, "cudavk: unsupported rendering colors=%u layers=%u "
@@ -1628,85 +1629,68 @@ cpvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       .height = pRenderingInfo->renderArea.offset.y +
                 pRenderingInfo->renderArea.extent.height,
       .nr_cbufs = pRenderingInfo->colorAttachmentCount,
-      .color_encoding = -1,
    };
 
-   const VkRenderingAttachmentInfo *cat =
-      pRenderingInfo->colorAttachmentCount ?
-      &pRenderingInfo->pColorAttachments[0] : NULL;
    const VkRenderingAttachmentInfo *dat = pRenderingInfo->pDepthAttachment;
    struct cpvk_image *cimg = NULL, *dimg = NULL;
-   struct cpvk_image_view *cview = NULL;
-   unsigned color_level = 0;
-   enum pipe_format color_format = PIPE_FORMAT_NONE;
    struct cp_depth_attachment depth = {0};
 
-   if (cat && cat->imageView) {
-      VK_FROM_HANDLE(cpvk_image_view, view, cat->imageView);
-      if (view && view->image && view->image->mem) {
-         cview = view;
-         cimg = view->image;
-         /*
-          * The view's subresource, not the image's base. A cube map is
-          * rendered one face at a time through a view whose baseArrayLayer
-          * selects the face, and a mip chain likewise through baseMipLevel.
-          * Ignoring both meant every face of pbribl's environment cube was
-          * rendered over face zero, so its spheres reflected nothing.
-          */
-         color_level = MIN2(view->vk.base_mip_level,
-                            CPVK_MAX_MIP_LEVELS - 1);
-         fb.width = u_minify(cimg->vk.extent.width, color_level);
-         fb.height = u_minify(cimg->vk.extent.height, color_level);
-         fb.color = (void *)(uintptr_t)(cimg->mem->dev_ptr + cimg->offset +
-                                        cimg->level_offset[color_level] +
-                                        (uint64_t)view->vk.base_array_layer *
-                                        cimg->level_size[color_level]);
-         /*
-          * The view's format decides the encoding, not the image's. They are
-          * usually the same and were assumed to be; when they are not, the
-          * difference is a channel order, and the sample suite's triangle came
-          * out with red and blue exchanged and every pixel otherwise exact.
-          */
-         const struct cpvk_format_info *vf = cpvk_format_info(view->vk.format);
-         color_format = vk_format_to_pipe_format(view->vk.format);
-         fb.color_encoding = vf ? vf->color : cimg->color;
-         /*
-          * A format the writeback kernel cannot encode is refused here, in
-          * the same shape as the unsupported depth format below, because
-          * the alternative is not "no picture" but a wrong one. Every draw
-          * path resolves the encoding as MAX2(fb.color_encoding, 0)
-          * (cp_renderer.c:4129, :4560, :8465, :8935) and 0 is
-          * CP_COLOR_R8G8B8A8_UNORM, so a -1 attachment was rendered as if
-          * it were RGBA8: measured on VK_FORMAT_R16G16_UNORM, a
-          * LOAD_OP_CLEAR packed the real format correctly and the draw then
-          * wrote the bytes ff 00 00 ff over it, which reads back as
-          * R16=255 G16=65280. No error was returned at any point.
-          *
-          * vkCreateImage stays permissive on purpose (see cpvk_image.c), and
-          * vkGetPhysicalDeviceImageFormatProperties2 already refuses this
-          * usage, so this is the first place a client that never asked can
-          * be told -- and it is the last place before the pixels are wrong.
-          */
-         if (fb.color_encoding < 0) {
-            fprintf(stderr, "cudavk: unsupported colour attachment format %u "
-                    "(no writeback encoding)\n", view->vk.format);
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-            return;
-         }
-         /* How far apart the samples are, which the renderer needs in order
-          * to write them and the resolve needs in order to find them. */
-         fb.color_sample_stride = (unsigned)cimg->sample_stride;
-         /* Trusted internal mutation token, not a descriptor cookie. Its lifetime
-          * follows Vulkan command-resource lifetime rules. */
-         fb.texture_cookie = (uint64_t)(uintptr_t)view->image;
+   for (unsigned i = 0; i < CP_MAX_COLOR_ATTACHMENTS; ++i)
+      fb.colors[i].encoding = -1;
 
-         if (cp_debug->debug_rt)
-            fprintf(stderr, "rt: %ux%u layer=%u level=%u layers=%u img=%ux%u "
-                    "fmt=%u base=%p\n", fb.width, fb.height,
-                    view->vk.base_array_layer, view->vk.base_mip_level,
-                    pRenderingInfo->layerCount, cimg->vk.extent.width,
-                    cimg->vk.extent.height, view->vk.format, fb.color);
+   for (unsigned i = 0; i < fb.nr_cbufs; ++i) {
+      const VkRenderingAttachmentInfo *cat = &pRenderingInfo->pColorAttachments[i];
+      cmd->clear_color_image[i] = NULL;
+      if (!cat->imageView)
+         continue;
+      VK_FROM_HANDLE(cpvk_image_view, view, cat->imageView);
+      struct cpvk_image *img = view->image;
+      if (!img || !img->mem) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
       }
+
+      /* Rasterization uses a common pixel index. Check the actual mip
+       * extents before using that index with multiple image bases. */
+      unsigned level = MIN2(view->vk.base_mip_level, CPVK_MAX_MIP_LEVELS - 1);
+      unsigned width = u_minify(img->vk.extent.width, level);
+      unsigned height = u_minify(img->vk.extent.height, level);
+      if (cimg && (width != fb.width || height != fb.height ||
+                   img->vk.samples != cimg->vk.samples)) {
+         fprintf(stderr, "cudavk: colour attachment size or sample mismatch\n");
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      cimg = img;
+      fb.width = width;
+      fb.height = height;
+
+      /* A view can change the channel order and select a cube face or mip.
+       * Reject an unencodable view before any draw can write RGBA8 to it. */
+      const struct cpvk_format_info *vf = cpvk_format_info(view->vk.format);
+      if (!vf || vf->color < 0) {
+         fprintf(stderr, "cudavk: unsupported colour attachment format %u "
+                 "(no writeback encoding)\n", view->vk.format);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      fb.colors[i] = (struct cp_color_attachment) {
+         .data = (void *)(uintptr_t)(img->mem->dev_ptr + img->offset +
+                    img->level_offset[level] + (uint64_t)view->vk.base_array_layer *
+                    img->level_size[level]),
+         .encoding = vf->color,
+         .sample_stride = (unsigned)img->sample_stride,
+         .texture_cookie = (uint64_t)(uintptr_t)img,
+      };
+      cmd->clear_color_image[i] = img;
+      cmd->clear_color_stride[i] = img->row_stride[level];
+      cmd->clear_color_format[i] = vk_format_to_pipe_format(view->vk.format);
+      if (cp_debug->debug_rt)
+         fprintf(stderr, "rt: %ux%u layer=%u level=%u layers=%u img=%ux%u "
+                 "fmt=%u base=%p slot=%u\n", width, height,
+                 view->vk.base_array_layer, level, pRenderingInfo->layerCount,
+                 img->vk.extent.width, img->vk.extent.height, view->vk.format,
+                 fb.colors[i].data, i);
    }
 
    if (dat && dat->imageView) {
@@ -1837,31 +1821,29 @@ cpvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    cmd->fb = fb;
    cmd->has_fb = true;
 
-   /* What a vkCmdClearAttachments in this pass will clear, resolved once
-    * here: the same subresource LOAD_OP_CLEAR below writes. */
-   cmd->clear_color_image = cimg;
-   cmd->clear_color_stride = cimg ? cimg->row_stride[color_level] : 0;
-   cmd->clear_color_format = color_format;
    cmd->clear_area = pRenderingInfo->renderArea;
-
-   cmd->resolve_valid = false;
-   if (cat && cview && cat->resolveImageView != VK_NULL_HANDLE &&
-       cat->resolveMode != VK_RESOLVE_MODE_NONE) {
+   cmd->num_resolves = 0;
+   for (unsigned i = 0; i < fb.nr_cbufs; ++i) {
+      const VkRenderingAttachmentInfo *cat = &pRenderingInfo->pColorAttachments[i];
+      struct cpvk_image *src = cmd->clear_color_image[i];
+      if (!src || cat->resolveImageView == VK_NULL_HANDLE ||
+          cat->resolveMode == VK_RESOLVE_MODE_NONE)
+         continue;
       VK_FROM_HANDLE(cpvk_image_view, rview, cat->resolveImageView);
       struct cpvk_image *rimg = rview ? rview->image : NULL;
       unsigned rlevel = rview ? MIN2(rview->vk.base_mip_level,
                                      CPVK_MAX_MIP_LEVELS - 1) : 0;
       enum pipe_format rformat = rview
          ? vk_format_to_pipe_format(rview->vk.format) : PIPE_FORMAT_NONE;
-      unsigned bpp = util_format_get_blocksize(color_format);
+      unsigned bpp = util_format_get_blocksize(cmd->clear_color_format[i]);
       unsigned rbpp = util_format_get_blocksize(rformat);
       const struct cpvk_format_info *rf = rview
          ? cpvk_format_info(rview->vk.format) : NULL;
       if (cat->resolveMode != VK_RESOLVE_MODE_AVERAGE_BIT ||
-          !rimg || !rimg->mem || cimg->vk.samples <= 1 ||
+          !rimg || !rimg->mem || src->vk.samples <= 1 ||
           rimg->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
           bpp != 4 || rbpp != bpp || !rf ||
-          rf->color != fb.color_encoding ||
+          rf->color != fb.colors[i].encoding ||
           (uint64_t)pRenderingInfo->renderArea.offset.x +
              pRenderingInfo->renderArea.extent.width >
              u_minify(rimg->vk.extent.width, rlevel) ||
@@ -1873,30 +1855,29 @@ cpvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       }
       uint64_t src_offset =
          (uint64_t)pRenderingInfo->renderArea.offset.y *
-            cimg->row_stride[color_level] +
+            cmd->clear_color_stride[i] +
          (uint64_t)pRenderingInfo->renderArea.offset.x * bpp;
       uint64_t dst_offset = rimg->level_offset[rlevel] +
          (uint64_t)rview->vk.base_array_layer * rimg->level_size[rlevel] +
          (uint64_t)pRenderingInfo->renderArea.offset.y *
             rimg->row_stride[rlevel] +
          (uint64_t)pRenderingInfo->renderArea.offset.x * bpp;
-      cmd->resolve = (struct cpvk_copy) {
+      cmd->resolves[cmd->num_resolves++] = (struct cpvk_copy) {
          .dst_image = rimg,
-         .src = (CUdeviceptr)(uintptr_t)fb.color + src_offset,
+         .src = (CUdeviceptr)(uintptr_t)fb.colors[i].data + src_offset,
          .dst = rimg->mem->dev_ptr + rimg->offset + dst_offset,
-         .src_pitch = cimg->row_stride[color_level],
+         .src_pitch = cmd->clear_color_stride[i],
          .dst_pitch = rimg->row_stride[rlevel],
          .width_bytes =
             (size_t)pRenderingInfo->renderArea.extent.width * bpp,
          .rows = pRenderingInfo->renderArea.extent.height,
-         .src_end = cpvk_image_end(cimg),
+         .src_end = cpvk_image_end(src),
          .dst_end = cpvk_image_end(rimg),
-         .samples = MAX2(cimg->vk.samples, 1u),
-         .sample_stride = cimg->sample_stride,
-         .encoding = fb.color_encoding,
+         .samples = MAX2(src->vk.samples, 1u),
+         .sample_stride = src->sample_stride,
+         .encoding = fb.colors[i].encoding,
          .dst_encoding = rf->color,
       };
-      cmd->resolve_valid = true;
    }
 
    /*
@@ -1919,8 +1900,8 @@ cpvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       if (scope == CP_RENDER_SCOPE_NONE)
          return;
       cmd->active_scope = scope;
-      cmd->scopes[scope].color_load_op = cat ? cat->loadOp :
-                                             VK_ATTACHMENT_LOAD_OP_LOAD;
+      cmd->scopes[scope].color_load_op = fb.nr_cbufs == 1
+         ? pRenderingInfo->pColorAttachments[0].loadOp : VK_ATTACHMENT_LOAD_OP_LOAD;
       cmd->scopes[scope].full_render_area =
          pRenderingInfo->renderArea.offset.x == 0 &&
          pRenderingInfo->renderArea.offset.y == 0 &&
@@ -1934,24 +1915,28 @@ cpvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    }
 
    /* LOAD_OP_CLEAR, recorded in order with the draws that follow it. */
-   if (cat && cimg && cat->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+   for (unsigned i = 0; i < fb.nr_cbufs; ++i) {
+      const VkRenderingAttachmentInfo *cat = &pRenderingInfo->pColorAttachments[i];
+      if (!cmd->clear_color_image[i] || cat->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR)
+         continue;
+      enum pipe_format color_format = cmd->clear_color_format[i];
       unsigned bpp = util_format_get_blocksize(color_format);
       struct cpvk_op *op = cpvk_op_alloc(cmd, CPVK_OP_CLEAR);
       if (!op)
          return;
       op->clear = (struct cpvk_clear) {
-         .image = cimg,
-         .data = fb.color,
+         .image = cmd->clear_color_image[i],
+         .data = fb.colors[i].data,
          .offset =
             (uint64_t)pRenderingInfo->renderArea.offset.y *
-               cimg->row_stride[color_level] +
+               cmd->clear_color_stride[i] +
             (uint64_t)pRenderingInfo->renderArea.offset.x * bpp,
          .width = pRenderingInfo->renderArea.extent.width,
          .height = pRenderingInfo->renderArea.extent.height,
-         .stride = cimg->row_stride[color_level],
+         .stride = cmd->clear_color_stride[i],
          .pixel_size = bpp,
          .samples = cmd->fb_samples,
-         .sample_stride = fb.color_sample_stride,
+         .sample_stride = fb.colors[i].sample_stride,
       };
       util_format_pack_rgba(color_format, op->clear.value,
                             cat->clearValue.color.float32, 1);
@@ -2131,6 +2116,12 @@ cpvk_record_draw_cmd(struct cpvk_cmd_buffer *cmd, unsigned count, unsigned first
    d->scope_index = cmd->active_scope;
    d->viewport = cmd->graphics_pipeline->static_viewport
       ? cmd->graphics_pipeline->viewport : cmd->viewport;
+   /* Mesa's common vkCmdSetBlendConstants writes the dynamic state.
+    * Snapshot the effective value now, before the next setter can change it. */
+   if (d->pipeline->blend.enable)
+      memcpy(d->blend_constants, d->pipeline->dynamic_blend_constants
+             ? cmd->vk.dynamic_graphics_state.cb.blend_constants
+             : d->pipeline->blend.constants, sizeof(d->blend_constants));
    d->scissor = cmd->graphics_pipeline->static_scissor
       ? cmd->graphics_pipeline->scissor : cmd->scissor;
    d->range = (struct cp_draw_range) {
@@ -2161,6 +2152,8 @@ cpvk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
 {
    VK_FROM_HANDLE(cpvk_cmd_buffer, cmd, commandBuffer);
    CPVK_CTX_SCOPE_RECORD(cpvk_cmd_buffer_device(cmd));
+   if (!vertexCount || !instanceCount)
+      return;
    cpvk_record_draw_cmd(cmd, vertexCount, firstVertex, instanceCount,
                     firstInstance, 0, false);
 }
@@ -2172,6 +2165,8 @@ cpvk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount,
 {
    VK_FROM_HANDLE(cpvk_cmd_buffer, cmd, commandBuffer);
    CPVK_CTX_SCOPE_RECORD(cpvk_cmd_buffer_device(cmd));
+   if (!indexCount || !instanceCount)
+      return;
    cpvk_record_draw_cmd(cmd, indexCount, firstIndex, instanceCount, firstInstance,
                     vertexOffset, true);
 }
@@ -2297,6 +2292,7 @@ cpvk_execute_clear(struct cpvk_device *dev, const struct cpvk_clear *c)
 struct cpvk_batch_state {
    const void *pipeline;
    struct cp_viewport_state viewport;
+   float blend_constants[4];
    unsigned fb_samples;
    /*
     * The fragment stage's bindings. The renderer carries them per draw and
@@ -2313,6 +2309,8 @@ static const struct cp_batch_state_field cpvk_batch_state_field_table[] = {
                    sizeof(((struct cpvk_batch_state *)0)->pipeline) },
    { "viewport",   offsetof(struct cpvk_batch_state, viewport),
                    sizeof(((struct cpvk_batch_state *)0)->viewport) },
+   { "blend_constants", offsetof(struct cpvk_batch_state, blend_constants),
+                        sizeof(((struct cpvk_batch_state *)0)->blend_constants) },
    { "fb_samples", offsetof(struct cpvk_batch_state, fb_samples),
                    sizeof(((struct cpvk_batch_state *)0)->fb_samples) },
    { "fs_ubos",    offsetof(struct cpvk_batch_state, fs_ubos),
@@ -2350,8 +2348,8 @@ cpvk_build_batch_key(struct cpvk_device *dev, const struct cpvk_draw_cmd *d,
 
    /* The colour target's identity. Natively an image view names it, and its
     * memory is what the kernels write, so both go in. */
-   key->cbuf_texture = packet->scope->fb.color;
-   key->color_data = packet->scope->fb.color;
+   key->cbuf_texture = packet->scope->fb.colors[0].data;
+   key->color_data = packet->scope->fb.colors[0].data;
    key->zs_texture = packet->scope->fb.has_zs ? (const void *)(uintptr_t)1 : NULL;
    key->visbuf = cp->visbuf;
    key->depthbuf = cp->depthbuf;
@@ -2359,7 +2357,7 @@ cpvk_build_batch_key(struct cpvk_device *dev, const struct cpvk_draw_cmd *d,
    key->fb_h = packet->scope->fb.height;
    key->fb_nr_cbufs = packet->scope->fb.nr_cbufs;
    key->fb_samples = packet->scope->attachment_samples;
-   key->cbuf_format = (uint32_t)packet->scope->fb.color_encoding;
+   key->cbuf_format = (uint32_t)packet->scope->fb.colors[0].encoding;
 
    key->mode = d->call.mode;
    key->index_size = d->call.index_size;
@@ -2373,6 +2371,7 @@ cpvk_build_batch_key(struct cpvk_device *dev, const struct cpvk_draw_cmd *d,
    memset(&state, 0, sizeof(state));
    state.pipeline = d->pipeline;
    state.viewport = d->viewport;
+   memcpy(state.blend_constants, d->blend_constants, sizeof(d->blend_constants));
    state.fb_samples = packet->scope->attachment_samples;
    for (unsigned i = 0; i < CP_MAX_CONST_BUFFERS; i++)
       state.fs_ubos[i] = packet->state.fs_ubos[i];
@@ -2429,7 +2428,10 @@ cpvk_batch_structural(struct cpvk_device *dev, const struct cp_render_scope *sco
     * Nothing blended or side-effecting may join: the shade chain in such a
     * scope exists only to let a fragment discard.
     */
-   if (!scope->fb.nr_cbufs || !scope->fb.color) {
+   /* The batch key only identifies one target. */
+   if (scope->fb.nr_cbufs > 1 || (p->fs && p->fs->depth_output))
+      return false;
+   if (!scope->fb.nr_cbufs || !scope->fb.colors[0].data) {
       if (cp_debug->no_depth_only_batch)
          return false;
       if (!p->fs || p->fs->writes_memory || p->blend.enable)
@@ -2533,6 +2535,8 @@ cpvk_draws_mergeable(const struct cpvk_draw_cmd *a, const struct cpvk_draw_cmd *
                        pa->num_velem * sizeof(pa->velem[0])), "vertex layout");
       CPVK_DIFF(pa->samples != pb->samples, "sample count");
    }
+   CPVK_DIFF(memcmp(a->blend_constants, b->blend_constants, sizeof(a->blend_constants)),
+             "blend constants");
    CPVK_DIFF(memcmp(&a->viewport, &b->viewport, sizeof(a->viewport)), "viewport");
    /*
     * The scissor need not match when the renderer will carry one rectangle
@@ -2659,6 +2663,8 @@ cpvk_draws_episode_compatible(const struct cp_render_scope *sa,
    if (!pa || !pb)
       return false;
 
+   if (memcmp(a->blend_constants, b->blend_constants, sizeof(a->blend_constants)))
+      return false;
    if (!sa || !sb || sa->serial != sb->serial || pa->samples != pb->samples)
       return false;
 
@@ -2873,6 +2879,7 @@ cpvk_prepare_draw(struct cpvk_device *dev, const struct cp_render_scope *scope,
    packet->state.raster = p->raster;
    packet->state.depth = p->depth;
    packet->state.blend = p->blend;
+   memcpy(packet->state.blend.constants, d->blend_constants, sizeof(d->blend_constants));
    packet->state.pipeline_samples = p->samples;
    memcpy(packet->state.velem, p->velem, sizeof(packet->state.velem));
    memcpy(packet->state.vb_base, d->vb_base, sizeof(packet->state.vb_base));
@@ -2977,11 +2984,11 @@ cpvk_execute_draw_indirect(struct cpvk_device *dev,
       r->plan_prev = NULL;
       r->plan_mergeable = false;
       r->range.count = p[0];
-      r->call.instance_count = MAX2(p[1], 1u);
+      r->call.instance_count = p[1];
       r->range.start = p[2];
       r->range.index_bias = d->indirect_indexed ? (int32_t)p[3] : 0;
       r->call.start_instance = d->indirect_indexed ? p[4] : p[3];
-      if (!r->range.count)
+      if (!r->range.count || !r->call.instance_count)
          continue;
       cpvk_execute_draw_cmd(dev, scope, r);
    }
@@ -3097,7 +3104,50 @@ cpvk_execute_draw_cmd(struct cpvk_device *dev, const struct cp_render_scope *sco
       .instance_counts = { packet.call.instance_count },
       .scissors = { packet.scissor },
    };
-   cp_draw_execute_batch(cp, &direct);
+   /* The batcher caps the triangle count but a direct draw bypasses
+    * that cap. At eight clip slots per input triangle a single terrain
+    * draw can otherwise request tens of GiB. Keep the original primitive
+    * order. Split between instances first and within an instance only
+    * when that instance exceeds the whole budget.
+    *
+    * Each piece executes on the same stream and reuses the device-only
+    * arena. It sees the depth and colour committed by previous pieces.
+    * Only assembly sees the offsets. Shader draw parameters are unchanged.
+    */
+   const unsigned tris = cp_triangles_for_draw(d->call.mode, d->range.count);
+   const unsigned instances = d->call.instance_count;
+   if (!tris || !instances)
+      return;
+   if ((uint64_t)tris * instances <= CP_MAX_BATCH_TRIS) {
+      cp_draw_execute_batch(cp, &direct);
+      return;
+   }
+
+   const unsigned group = MAX2(CP_MAX_BATCH_TRIS / tris, 1u);
+   for (unsigned first = 0; first < instances && !cp->device_fatal; ) {
+      unsigned n = MIN2(group, instances - first);
+      direct.info.instance_count = direct.instance_counts[0] = n;
+      direct.info.instance_offset = first;
+      for (unsigned t = 0; t < tris && !cp->device_fatal; ) {
+         unsigned count = MIN2(tris - t, (unsigned)CP_MAX_BATCH_TRIS);
+         direct.info.primitive_offset = t;
+         switch (d->call.mode) {
+         case MESA_PRIM_TRIANGLE_STRIP:
+         case MESA_PRIM_TRIANGLE_FAN:
+            direct.draws[0].count = count + 2;
+            break;
+         case MESA_PRIM_POINTS:
+            direct.draws[0].count = count;
+            break;
+         default:
+            direct.draws[0].count = count * 3;
+            break;
+         }
+         cp_draw_execute_batch(cp, &direct);
+         t += count;
+      }
+      first += n;
+   }
 }
 
 /* ----------------------------------------------------------- transfers */
@@ -3598,14 +3648,16 @@ cpvk_CmdClearAttachments(VkCommandBuffer commandBuffer,
          unsigned w = (unsigned)(x1 - x0), h = (unsigned)(y1 - y0);
 
          if (at->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
-            if (at->colorAttachment != 0 || !cmd->fb.color ||
-                !cmd->clear_color_image) {
+            unsigned i = at->colorAttachment;
+            if (i >= cmd->fb.nr_cbufs) {
                cpvk_clear_refuse(cmd, "vkCmdClearAttachments: no such colour "
-                                 "attachment (this driver binds one)");
+                                 "attachment");
                return;
             }
+            if (!cmd->clear_color_image[i])
+               continue;
             unsigned bpp =
-               util_format_get_blocksize(cmd->clear_color_format);
+               util_format_get_blocksize(cmd->clear_color_format[i]);
             if (bpp != 1 && bpp != 2 && bpp != 4 && bpp != 8 && bpp != 16) {
                cpvk_clear_refuse(cmd,
                   "vkCmdClearAttachments: unsupported colour element size");
@@ -3616,19 +3668,19 @@ cpvk_CmdClearAttachments(VkCommandBuffer commandBuffer,
             if (!op)
                return;
             op->clear = (struct cpvk_clear) {
-               .image = cmd->clear_color_image,
-               .data = cmd->fb.color,
-               .offset = (uint64_t)y0 * cmd->clear_color_stride +
+               .image = cmd->clear_color_image[i],
+               .data = cmd->fb.colors[i].data,
+               .offset = (uint64_t)y0 * cmd->clear_color_stride[i] +
                          (uint64_t)x0 * bpp,
                .width = w,
                .height = h,
-               .stride = cmd->clear_color_stride,
+               .stride = cmd->clear_color_stride[i],
                .pixel_size = bpp,
                .samples = cmd->fb_samples,
-               .sample_stride = cmd->fb.color_sample_stride,
+               .sample_stride = cmd->fb.colors[i].sample_stride,
                .mid_pass = true,
             };
-            util_format_pack_rgba(cmd->clear_color_format, op->clear.value,
+            util_format_pack_rgba(cmd->clear_color_format[i], op->clear.value,
                                   at->clearValue.color.float32, 1);
          }
 
@@ -4080,10 +4132,10 @@ cpvk_CmdEndRendering(VkCommandBuffer commandBuffer)
    CPVK_CTX_SCOPE_RECORD(cpvk_cmd_buffer_device(cmd));
 
    /* The colour resolve is ordered before the explicit end marker. */
-   if (cmd->resolve_valid) {
+   for (unsigned i = 0; i < cmd->num_resolves; ++i) {
       struct cpvk_copy *copy = cpvk_record_copy(cmd);
       if (copy)
-         *copy = cmd->resolve;
+         *copy = cmd->resolves[i];
    }
 
    struct cpvk_op *op = cpvk_op_alloc(cmd, CPVK_OP_END_RENDER);
@@ -4101,7 +4153,7 @@ cpvk_CmdEndRendering(VkCommandBuffer commandBuffer)
 
    cmd->active_scope = CP_RENDER_SCOPE_NONE;
    cmd->has_fb = false;
-   cmd->resolve_valid = false;
+   cmd->num_resolves = 0;
 }
 
 /*

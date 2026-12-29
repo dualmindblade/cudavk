@@ -55,14 +55,7 @@ static const struct cpvk_format_info cpvk_formats[] = {
    { VK_FORMAT_B10G11R11_UFLOAT_PACK32, CP_TEXEL_R11G11B10_FLOAT, CP_COLOR_R11G11B10_FLOAT,    false },
    { VK_FORMAT_A2B10G10R10_UNORM_PACK32, CP_TEXEL_A2B10G10R10_UNORM, CP_COLOR_A2B10G10R10_UNORM, false },
    { VK_FORMAT_R5G6B5_UNORM_PACK16, CP_TEXEL_R5G6B5_UNORM,       -1,                           false },
-   /*
-    * The one renderable integer format, and it is renderable only: there is
-    * no CP_TEXEL_* decode for it, so it is a colour attachment and a transfer
-    * end, not a texture. That is what the sampler can honestly do today --
-    * an integer texel would come back through a float filter path -- and the
-    * feature bits below say exactly that and no more.
-    */
-   { VK_FORMAT_R8G8B8A8_UINT,       CP_TEXEL_UNSUPPORTED,        CP_COLOR_R8G8B8A8_UINT,       false },
+   { VK_FORMAT_R8G8B8A8_UINT,       CP_TEXEL_R8G8B8A8_UINT,      CP_COLOR_R8G8B8A8_UINT,       false },
    { VK_FORMAT_BC1_RGB_UNORM_BLOCK,  CP_TEXEL_DXT1_RGB,           -1,                           false },
    { VK_FORMAT_BC1_RGB_SRGB_BLOCK,   CP_TEXEL_DXT1_RGB,           -1,                           false },
    { VK_FORMAT_BC1_RGBA_UNORM_BLOCK, CP_TEXEL_DXT1_RGBA,          -1,                           false },
@@ -115,7 +108,8 @@ static bool
 cpvk_format_storage(VkFormat format)
 {
    const struct cpvk_format_info *info = cpvk_format_info(format);
-   if (!info || !info->texel || info->depth)
+   /* The storage path moves a packed word, not four widened channels. */
+   if (!info || !info->texel || info->depth || format == VK_FORMAT_R8G8B8A8_UINT)
       return false;
    enum pipe_format pfmt = vk_format_to_pipe_format(format);
    const struct util_format_description *desc = util_format_description(pfmt);
@@ -495,17 +489,24 @@ cpvk_image_view_refresh(struct cpvk_image_view *view)
 
    enum pipe_format pfmt = vk_format_to_pipe_format(view->vk.format);
    unsigned levels = MIN2(img->vk.mip_levels, CP_MAX_TEXTURE_LEVELS);
+   /* Mutable colour views can reinterpret compatible bytes. Preserve the
+    * underlying depth/stencil packing when viewing only one aspect. */
+   const struct cpvk_format_info *format = cpvk_format_info(view->vk.format);
+   uint32_t texel = (view->vk.aspects & VK_IMAGE_ASPECT_COLOR_BIT)
+      ? (format ? format->texel : CP_TEXEL_UNSUPPORTED) : img->texel;
    *view->tex_info_host = (struct cp_texture_info) {
       .base = img->mem ? img->mem->dev_ptr + img->offset : 0,
       .width = img->vk.extent.width,
       .height = img->vk.extent.height,
-      .depth = MAX2(img->vk.extent.depth, img->vk.array_layers),
+      /* Sampling and textureSize address only layers visible in this view. */
+      .depth = view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D
+         ? img->vk.extent.depth : view->vk.layer_count,
       .format = pfmt,
       .target = cpvk_tex_target(view->vk.view_type),
       .first_level = view->vk.base_mip_level,
       .last_level = view->vk.base_mip_level + view->vk.level_count - 1,
       .first_layer = view->vk.base_array_layer,
-      .encoding = img->texel,
+      .encoding = texel,
       .blocksize = util_format_get_blocksize(pfmt),
       .is_srgb = util_format_is_srgb(pfmt),
    };
@@ -543,7 +544,7 @@ static void
 cpvk_view_report_undecodable(const struct cpvk_image_view *view)
 {
    const struct cpvk_image *img = view->image;
-   if (!img || img->texel != CP_TEXEL_UNSUPPORTED ||
+   if (!img || view->tex_info_host->encoding != CP_TEXEL_UNSUPPORTED ||
        !(img->vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT))
       return;
 
@@ -557,9 +558,9 @@ cpvk_view_report_undecodable(const struct cpvk_image_view *view)
    simple_mtx_lock(&reported_lock);
    bool seen = false;
    for (unsigned i = 0; i < num_reported; i++)
-      seen |= reported[i] == img->vk_format;
+      seen |= reported[i] == view->vk.format;
    if (!seen && num_reported < ARRAY_SIZE(reported))
-      reported[num_reported++] = img->vk_format;
+      reported[num_reported++] = view->vk.format;
    simple_mtx_unlock(&reported_lock);
    if (seen)
       return;
@@ -569,7 +570,7 @@ cpvk_view_report_undecodable(const struct cpvk_image_view *view)
            "cannot decode as a texture: every texture read of it returns "
            "opaque black (0,0,0,1). Add a CP_TEXEL_* decode in "
            "kernels/cp_sampler.cu and the row in cpvk_image.c to fix it.\n",
-           (unsigned)img->vk_format);
+           (unsigned)view->vk.format);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -747,7 +748,7 @@ cpvk_CreateSampler(VkDevice _device, const VkSamplerCreateInfo *pCreateInfo,
       .max_anisotropy = pCreateInfo->anisotropyEnable ?
                         pCreateInfo->maxAnisotropy : 0.0f,
       .compare_enable = pCreateInfo->compareEnable,
-      /* PROBE (debug_tex): scope Phase B's shadow-tap emission. */
+      .compare_func = pCreateInfo->compareEnable ? pCreateInfo->compareOp : 0,
 #ifdef VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT
       .non_seamless_cube =
          !!(pCreateInfo->flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT),

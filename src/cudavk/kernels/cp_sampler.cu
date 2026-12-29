@@ -387,6 +387,14 @@ cp_fetch_texel(const struct cp_texture_info *tex, unsigned level,
          out.a = (float)((p >> 30) & 0x3) * (1.0f / 3.0f);
          break;
       }
+      case CP_TEXEL_R8G8B8A8_UINT:
+         /* The sampler ABI carries four float registers. Preserve each
+          * channel's integer bits until the caller consumes its uvec4. */
+         out.r = __int_as_float((int)t[0]);
+         out.g = __int_as_float((int)t[1]);
+         out.b = __int_as_float((int)t[2]);
+         out.a = __int_as_float((int)t[3]);
+         break;
       case CP_TEXEL_R32_SINT: {
          int v = *(const int *)t;
          out.r = __int_as_float(v); out.g = 0.0f; out.b = 0.0f; out.a = 1.0f;
@@ -602,12 +610,28 @@ cp_cube_derivs(float x, float y, float z, float dx, float dy, float dz,
  * `off_x`/`off_y` are textureGatherOffset()'s constant offset in texels; a
  * filtered sample passes zero and the addition folds away.
  */
-template <bool gather>
+static __device__ __forceinline__ float
+cp_shadow_compare(unsigned op, float ref, float depth)
+{
+   switch (op) {
+   case CP_FUNC_NEVER:    return 0.0f;
+   case CP_FUNC_LESS:     return ref < depth;
+   case CP_FUNC_EQUAL:    return ref == depth;
+   case CP_FUNC_LEQUAL:   return ref <= depth;
+   case CP_FUNC_GREATER:  return ref > depth;
+   case CP_FUNC_NOTEQUAL: return ref != depth;
+   case CP_FUNC_GEQUAL:   return ref >= depth;
+   case CP_FUNC_ALWAYS:   return 1.0f;
+   default:               return 0.0f;
+   }
+}
+
+template <bool gather, bool shadow = false>
 static __device__ __forceinline__ struct cp_rgba
 cp_footprint4(const struct cp_texture_info *tex,
               const struct cp_sampler_info *samp, unsigned level,
               float su, float sv, int layer, int w, int h, bool cube,
-              int off_x, int off_y, unsigned comp, float *gathered)
+              int off_x, int off_y, unsigned comp, float *gathered, float ref = 0.0f)
 {
    float fu = su - 0.5f;
    float fv = sv - 0.5f;
@@ -640,6 +664,10 @@ cp_footprint4(const struct cp_texture_info *tex,
             t.r = samp->border_color[0]; t.g = samp->border_color[1];
             t.b = samp->border_color[2]; t.a = samp->border_color[3];
          }
+         /* Filter the test results, never the depths. This also applies
+          * to a border tap. */
+         if (shadow)
+            t.r = cp_shadow_compare(samp->compare_func, ref, t.r);
          if (gather) {
             gathered[j * 2 + i] =
                comp == 0 ? t.r : comp == 1 ? t.g : comp == 2 ? t.b : t.a;
@@ -656,17 +684,6 @@ cp_footprint4(const struct cp_texture_info *tex,
       acc_r * inv_w, acc_g * inv_w, acc_b * inv_w, acc_a * inv_w,
    };
    return c;
-}
-
-/* Bilinear filtering within one 2D slice. Keeping this as a force-inlined
- * fast path avoids imposing a z-tap loop on every ordinary 2D/cube sample. */
-static __device__ __forceinline__ struct cp_rgba
-cp_sample_linear_slice(const struct cp_texture_info *tex,
-                       const struct cp_sampler_info *samp, unsigned level,
-                       float su, float sv, int layer, int w, int h, bool cube)
-{
-   return cp_footprint4<false>(tex, samp, level, su, sv, layer, w, h, cube,
-                               0, 0, 0, nullptr);
 }
 
 /* Keep the additional z footprint out of the common 2D sampler's register
@@ -720,13 +737,13 @@ cp_sample_linear_3d(const struct cp_texture_info *tex,
 
 /* Sample one mip level with the given in-level filter. `layer` selects the
  * array slice or cube face, or the 3D slice. */
-template <bool filter_3d>
+template <bool filter_3d, bool shadow>
 static __device__ struct cp_rgba
 cp_sample_level_layer(const struct cp_texture_info *tex,
                       const struct cp_sampler_info *samp, unsigned level,
                       float u, float v, int layer, unsigned filter,
                       bool layer_is_normalized, float layer_coord,
-                      bool cube = false)
+                      bool cube, float ref)
 {
    struct cp_rgba c;
 
@@ -762,7 +779,8 @@ cp_sample_level_layer(const struct cp_texture_info *tex,
    }
 
    if (filter == CP_FILTER_LINEAR) {
-      c = cp_sample_linear_slice(tex, samp, level, su, sv, layer, w, h, cube);
+      c = cp_footprint4<false, shadow>(tex, samp, level, su, sv, layer, w, h, cube,
+                                      0, 0, 0, nullptr, ref);
    } else {
       int x = (int)floorf(su);
       int y = (int)floorf(sv);
@@ -773,6 +791,8 @@ cp_sample_level_layer(const struct cp_texture_info *tex,
          c.r = samp->border_color[0]; c.g = samp->border_color[1];
          c.b = samp->border_color[2]; c.a = samp->border_color[3];
       }
+      if (shadow)
+         c.r = cp_shadow_compare(samp->compare_func, ref, c.r);
    }
    return c;
 }
@@ -831,7 +851,7 @@ cp_tex_size(unsigned long long tex_handle, int lod, int component)
 static __device__ __forceinline__ struct cp_sampler_info
 cp_load_sampler(unsigned long long samp_handle)
 {
-   struct cp_sampler_info samp;
+   struct cp_sampler_info samp = {};
    if (samp_handle && cp_sampler_table) {
       unsigned idx = *(const unsigned *)(samp_handle + CP_DESC_SAMPLER_INDEX_OFFSET);
       samp = ((const struct cp_sampler_info *)cp_sampler_table)[idx];
@@ -848,12 +868,12 @@ cp_load_sampler(unsigned long long samp_handle)
    return samp;
 }
 
-template <bool filter_3d>
+template <bool filter_3d, bool shadow = false>
 static __device__ __forceinline__ float4
 cp_tex_sample_impl(unsigned long long tex_handle,
                    struct cp_sampler_info samp,
                    float c0, float c1, float c2, float explicit_lod,
-                   int coord_slot, int flags)
+                   float ref, int flags)
 {
    float4 result = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
 
@@ -867,6 +887,9 @@ cp_tex_sample_impl(unsigned long long tex_handle,
       return result;
 
    unsigned target = (unsigned)flags & CP_TEX_TARGET_MASK;
+
+   if (shadow && tex->encoding == CP_TEXEL_R16_UNORM)
+      ref = fminf(1.0f, fmaxf(0.0f, ref));
 
    unsigned base_level = tex->first_level;
    unsigned max_level = tex->last_level > base_level ? tex->last_level : base_level;
@@ -895,7 +918,7 @@ cp_tex_sample_impl(unsigned long long tex_handle,
       break;
    case CP_TEX_3D:
       /* Slice selection and z filtering are resolved per mip level inside
-       * cp_sample_level_layer<filter_3d>(), because depth shrinks with the
+       * cp_sample_level_layer<filter_3d, shadow>(), because depth shrinks with the
        * mip chain. */
       break;
    default:
@@ -921,7 +944,11 @@ cp_tex_sample_impl(unsigned long long tex_handle,
       else if (target == CP_TEX_2D_ARRAY || target == CP_TEX_3D)
          layer = (int)c2;
 
-      if (x < 0 || y < 0 || x >= w || y >= h)
+      unsigned depth = tex->depth;
+      if (target == CP_TEX_3D)
+         depth >>= level;
+      if (x < 0 || y < 0 || x >= w || y >= h ||
+          layer < 0 || (unsigned)layer >= (depth ? depth : 1u))
          return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
       struct cp_rgba c = cp_fetch_texel(tex, level, x, y, layer);
@@ -950,7 +977,7 @@ cp_tex_sample_impl(unsigned long long tex_handle,
        * magnitudes and a symmetric tap direction are used, so it does not
        * matter.
        */
-      const unsigned full = 0xFFFFFFFFu;
+      const unsigned full = __activemask();
       float du_dx, dv_dx, du_dy, dv_dy;
 
       if (target == CP_TEX_CUBE || target == CP_TEX_CUBE_ARRAY) {
@@ -1108,10 +1135,10 @@ cp_tex_sample_impl(unsigned long long tex_handle,
    unsigned filter = minifying ? samp.min_img_filter : samp.mag_img_filter;
 
    if (!minifying || samp.min_mip_filter == CP_MIPFILTER_NONE) {
-      struct cp_rgba c = cp_sample_level_layer<filter_3d>(
+      struct cp_rgba c = cp_sample_level_layer<filter_3d, shadow>(
          tex, &samp, base_level, u, v, layer, filter,
          target == CP_TEX_3D, c2,
-         target == CP_TEX_CUBE || target == CP_TEX_CUBE_ARRAY);
+         target == CP_TEX_CUBE || target == CP_TEX_CUBE_ARRAY, ref);
       return make_float4(c.r, c.g, c.b, c.a);
    }
 
@@ -1132,10 +1159,10 @@ cp_tex_sample_impl(unsigned long long tex_handle,
       struct cp_rgba acc = { 0.0f, 0.0f, 0.0f, 0.0f };
       for (int t = 0; t < aniso_taps; t++) {
          float off = tap_base + (float)t * tap_scale;
-         struct cp_rgba c = cp_sample_level_layer<filter_3d>(
+         struct cp_rgba c = cp_sample_level_layer<filter_3d, shadow>(
             tex, &samp, level, u + aniso_du * off, v + aniso_dv * off,
             layer, filter, target == CP_TEX_3D, c2,
-            target == CP_TEX_CUBE || target == CP_TEX_CUBE_ARRAY);
+            target == CP_TEX_CUBE || target == CP_TEX_CUBE_ARRAY, ref);
          acc.r += c.r; acc.g += c.g; acc.b += c.b; acc.a += c.a;
       }
       float inv = 1.0f / (float)aniso_taps;
@@ -1153,12 +1180,12 @@ cp_tex_sample_impl(unsigned long long tex_handle,
    for (int t = 0; t < aniso_taps; t++) {
       float off = tap_base + (float)t * tap_scale;
       float tu = u + aniso_du * off, tv = v + aniso_dv * off;
-      struct cp_rgba a = cp_sample_level_layer<filter_3d>(
+      struct cp_rgba a = cp_sample_level_layer<filter_3d, shadow>(
          tex, &samp, lo, tu, tv, layer, filter, target == CP_TEX_3D, c2,
-         target == CP_TEX_CUBE || target == CP_TEX_CUBE_ARRAY);
-      struct cp_rgba b = cp_sample_level_layer<filter_3d>(
+         target == CP_TEX_CUBE || target == CP_TEX_CUBE_ARRAY, ref);
+      struct cp_rgba b = cp_sample_level_layer<filter_3d, shadow>(
          tex, &samp, hi, tu, tv, layer, filter, target == CP_TEX_3D, c2,
-         target == CP_TEX_CUBE || target == CP_TEX_CUBE_ARRAY);
+         target == CP_TEX_CUBE || target == CP_TEX_CUBE_ARRAY, ref);
       acc.r += a.r + (b.r - a.r) * frac;
       acc.g += a.g + (b.g - a.g) * frac;
       acc.b += a.b + (b.b - a.b) * frac;
@@ -1173,7 +1200,7 @@ cp_tex_sample_impl(unsigned long long tex_handle,
 static __device__ __forceinline__ struct cp_sampler_info
 cp_entry_sampler(unsigned long long samp_handle)
 {
-   struct cp_sampler_info samp;
+   struct cp_sampler_info samp = {};
 #ifdef CP_SPECIALIZED_SAMPLER
    samp.wrap_s = CP_SPEC_WRAP_S;
    samp.wrap_t = CP_SPEC_WRAP_T;
@@ -1206,7 +1233,18 @@ cp_tex_sample_entry(unsigned long long tex_handle,
    return cp_tex_sample_impl<filter_3d>(tex_handle,
                                         cp_entry_sampler(samp_handle),
                                         c0, c1, c2, explicit_lod,
-                                        coord_slot, flags);
+                                        0.0f, flags);
+}
+
+/* Keep the reference at full precision. The ordinary sampler's code
+ * and its specialised variants do not need a comparison branch. */
+extern "C" __device__ float4
+cp_tex_shadow(unsigned long long tex_handle, unsigned long long samp_handle,
+              float c0, float c1, float c2, float explicit_lod,
+              float reference, int flags)
+{
+   return cp_tex_sample_impl<false, true>(tex_handle, cp_load_sampler(samp_handle),
+                                          c0, c1, c2, explicit_lod, reference, flags);
 }
 
 extern "C" __device__ float4

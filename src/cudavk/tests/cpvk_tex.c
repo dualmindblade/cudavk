@@ -11,6 +11,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdbool.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
 
@@ -59,8 +60,12 @@ pick_memory(VkPhysicalDevice pdev, uint32_t bits, VkMemoryPropertyFlags want)
 int
 main(int argc, char **argv)
 {
-   const char *vs_path = argc > 1 ? argv[1] : "tex.vert.spv";
-   const char *fs_path = argc > 2 ? argv[2] : "tex.frag.spv";
+   bool reinterpret = argc == 2 && !strcmp(argv[1], "--mutable-regions");
+   bool regions = reinterpret || (argc == 2 && !strcmp(argv[1], "--regions"));
+   const char *vs_path = argc > 1 && !regions ? argv[1] : "tex.vert.spv";
+   const char *fs_path = regions ? "regions.frag.spv" : argc > 2 ? argv[2] : "tex.frag.spv";
+   const VkDescriptorType tex_type = regions ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                                              : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
    const char *out = argc > 3 ? argv[3] : "native_tex.ppm";
 
    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -237,6 +242,22 @@ main(int argc, char **argv)
       .extent = { 4, 4, 1 }, .mipLevels = 1, .arrayLayers = 1,
       .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR,
       .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT };
+   if (regions) {
+      if (reinterpret)
+         timgi.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+      else
+         timgi.format = VK_FORMAT_R8G8B8A8_UINT;
+      timgi.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+      timgi.arrayLayers = 3;
+      VkFormatProperties p;
+      vkGetPhysicalDeviceFormatProperties(pdev, VK_FORMAT_R8G8B8A8_UINT, &p);
+      if (!(p.linearTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) ||
+          !(p.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) ||
+          (p.optimalTilingFeatures & (VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                      VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+                                      VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)))
+         return 2;
+   }
    VkImage timg;
    CHECK(vkCreateImage(dev, &timgi, NULL, &timg));
    VkMemoryRequirements treq;
@@ -261,6 +282,13 @@ main(int argc, char **argv)
       void *p;
       CHECK(vkMapMemory(dev, tmem, 0, VK_WHOLE_SIZE, 0, &p));
       unsigned char *t = (unsigned char *)p + lay.offset;
+      if (regions) {
+         memset(p, 0, treq.size);
+         const unsigned char a[] = {0, 1, 128, 255};
+         const unsigned char b[] = {254, 192, 3, 7};
+         memcpy(t + lay.arrayPitch + lay.rowPitch + 8, a, 4);
+         memcpy(t + 2 * lay.arrayPitch + 3 * lay.rowPitch + 4, b, 4);
+      }
       for (int y = 0; y < 4; y++)
          for (int x = 0; x < 4; x++) {
             unsigned char v = ((x + y) & 1) ? 240 : 40;
@@ -275,6 +303,12 @@ main(int argc, char **argv)
       .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
       .image = timg, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = timgi.format,
       .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+   if (regions) {
+      tvci.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+      tvci.format = VK_FORMAT_R8G8B8A8_UINT;
+      tvci.subresourceRange.baseArrayLayer = 1;
+      tvci.subresourceRange.layerCount = 2;
+   }
    VkImageView tview;
    CHECK(vkCreateImageView(dev, &tvci, NULL, &tview));
 
@@ -293,7 +327,7 @@ main(int argc, char **argv)
       { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
         .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT },
       { .binding = 1,
-        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .descriptorType = tex_type,
         .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
    };
    VkDescriptorSetLayoutCreateInfo dsli = {
@@ -304,7 +338,7 @@ main(int argc, char **argv)
 
    VkDescriptorPoolSize dps[2] = {
       { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 },
-      { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 } };
+      { tex_type, 1 } };
    VkDescriptorPoolCreateInfo dpi = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
       .maxSets = 1, .poolSizeCount = 2, .pPoolSizes = dps };
@@ -327,7 +361,7 @@ main(int argc, char **argv)
         .pBufferInfo = &dbi },
       { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dset,
         .dstBinding = 1, .descriptorCount = 1,
-        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .descriptorType = tex_type,
         .pImageInfo = &dii },
    };
    vkUpdateDescriptorSets(dev, 2, writes, 0, NULL);
@@ -412,6 +446,18 @@ main(int argc, char **argv)
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
    CHECK(vkBeginCommandBuffer(cmd, &bi));
 
+   if (regions) {
+      VkImageMemoryBarrier read = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = timg, .subresourceRange = tvci.subresourceRange,
+      };
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                           0, 0, NULL, 0, NULL, 1, &read);
+   }
    VkRenderingAttachmentInfo at = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
       .imageView = view,
@@ -462,6 +508,14 @@ main(int argc, char **argv)
    void *map = NULL;
    CHECK(vkMapMemory(dev, mem, 0, VK_WHOLE_SIZE, 0, &map));
 
+   if (regions) {
+      VkImageSubresource sub = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+      VkSubresourceLayout l;
+      vkGetImageSubresourceLayout(dev, img, &sub, &l);
+      const uint8_t *p = (const uint8_t *)map + l.offset + l.rowPitch * 32 + 32 * 4;
+      fprintf(stderr, "uint array result %u %u %u %u\n", p[0], p[1], p[2], p[3]);
+      return p[0] == 0 && p[1] == 255 && p[2] == 0 && p[3] == 255 ? 0 : 3;
+   }
    FILE *f = fopen(out, "wb");
    fprintf(f, "P6\n%d %d\n255\n", W, H);
    const unsigned char *px = map;

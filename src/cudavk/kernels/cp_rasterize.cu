@@ -405,6 +405,12 @@ cp_clip_one(struct cp_clip_args *args, uint32_t tri, uint32_t *ids)
       clip_copy(dst, src, slots);
       clip_copy(dst + slots, src + (size_t)i * slots, slots);
       clip_copy(dst + 2 * slots, src + (size_t)(i + 1) * slots, slots);
+      /* The provoking vertex can lie outside the clip volume. Keep its
+       * bit patterns in the leading vertex of every generated triangle. */
+      for (uint32_t flat = args->flat_outputs; flat; flat &= flat - 1) {
+         unsigned s = __ffs((int)flat) - 1;
+         dst[s] = v[s];
+      }
       /* Publish only after all three vertices are complete. A fused caller's
        * same thread consumes this in program order; later raster/interpolation
        * launches are ordered by the kernel boundary. */
